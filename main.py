@@ -9949,7 +9949,7 @@ def live_loop():
     matches = get_live_matches()
     print(
         f"Live matches: {len(matches)} | signals sent today: {sent_today} "
-        f"| soft target: about 5 (no hard cap)"
+        f"| daily limit: NONE | strict quality filters: ON"
     )
     print("LIVE SCAN START")
 
@@ -9967,11 +9967,11 @@ def live_loop():
         probability = float(signal[3] or 0)
         quality_score = (probability * 0.60) + (confidence * 0.40)
 
-        # Natural quality selection: normal threshold before the daily target;
-        # after ~5 signals, only exceptional candidates are allowed through.
-        min_quality = 84.0 if sent_today < 5 else 92.0
-        min_probability = 82.0 if sent_today < 5 else 90.0
-        min_confidence = 80.0 if sent_today < 5 else 90.0
+        # No daily signal target or count-based restriction.
+        # Keep the stronger quality thresholds active for every LIVE signal.
+        min_quality = 92.0
+        min_probability = 90.0
+        min_confidence = 90.0
 
         if (
             quality_score < min_quality
@@ -9998,11 +9998,10 @@ def live_loop():
     # No daily maximum: send every candidate that clears the quality gate.
     # The threshold becomes stricter after approximately five signals.
     for quality_score, probability, confidence, match, signal in candidates:
-        # Re-evaluate the soft-target threshold after each sent signal.
-        # This prevents a single scan from flooding the channel past ~5.
-        min_quality = 84.0 if sent_today < 5 else 92.0
-        min_probability = 82.0 if sent_today < 5 else 90.0
-        min_confidence = 80.0 if sent_today < 5 else 90.0
+        # No daily target: every candidate is judged by the same strict filters.
+        min_quality = 92.0
+        min_probability = 90.0
+        min_confidence = 90.0
         if (
             quality_score < min_quality
             or probability < min_probability
