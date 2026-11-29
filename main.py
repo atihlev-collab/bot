@@ -1594,7 +1594,7 @@ def analyze_live_match(fixture):
         # =========================================================
         # FIRST HALF OVER 1.5 CORNERS
         # =========================================================
-        if 29 <= minute <= 38:
+        if goal_diff <= 2 and 29 <= minute <= 38:
             fh_corner_probability = 60
             fh_corner_probability += max(0, best_pressure - 65) * 0.8
             fh_corner_probability += min(10, total_shots * 0.5)
@@ -1860,7 +1860,8 @@ def analyze_live_match(fixture):
         )
 
         if (
-            72 <= minute <= 78
+            goal_diff <= 2
+            and 72 <= minute <= 78
             and total_corners >= 11
             and total_shots >= 26
             and best_pressure >= 86
