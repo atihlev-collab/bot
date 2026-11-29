@@ -1860,15 +1860,15 @@ def analyze_live_match(fixture):
         )
 
         if (
-            70 <= minute <= 78
-            and total_corners >= 10
-            and total_shots >= 24
-            and best_pressure >= 83
+            72 <= minute <= 78
+            and total_corners >= 11
+            and total_shots >= 26
+            and best_pressure >= 86
             and live_dynamics.get("ready") is True
             and corner_window >= 2.0
-            and recent_corner_delta >= 1.0
-            and corner_pressure >= 30.0
-            and corner_probability >= 81
+            and recent_corner_delta >= 2.0
+            and corner_pressure >= 35.0
+            and corner_probability >= 84
         ):
             if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
                 return (
