@@ -1652,9 +1652,9 @@ def analyze_live_match(fixture):
 
         if (
             70 <= minute <= 80
-            and card_probability >= 82
-            and total_cards >= 4
-            and total_fouls >= 23
+            and card_probability >= 84
+            and total_cards >= 5
+            and total_fouls >= 25
             and goal_diff <= 2
         ):
             if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
@@ -1862,14 +1862,14 @@ def analyze_live_match(fixture):
         if (
             goal_diff <= 2
             and 72 <= minute <= 78
-            and total_corners >= 11
-            and total_shots >= 26
+            and total_corners >= 10
+            and total_shots >= 28
             and best_pressure >= 86
             and live_dynamics.get("ready") is True
             and corner_window >= 2.0
             and recent_corner_delta >= 2.0
             and corner_pressure >= 35.0
-            and corner_probability >= 84
+            and corner_probability >= 86
         ):
             if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
                 return (
