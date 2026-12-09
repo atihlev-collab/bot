@@ -11,7 +11,7 @@ from contextlib import contextmanager
 
 DB_PATH = os.getenv("BOT_MATCH_DYNAMICS_DB", "bot_match_dynamics.db")
 SNAPSHOT_INTERVAL_SECONDS = 60
-DYNAMICS_WINDOW_SECONDS = 360
+DYNAMICS_WINDOW_SECONDS = 600
 MIN_DYNAMICS_AGE_SECONDS = 120
 
 
@@ -65,9 +65,36 @@ def _connect():
             corners REAL NOT NULL DEFAULT 0,
             fouls REAL NOT NULL DEFAULT 0,
             yellow REAL NOT NULL DEFAULT 0,
-            red REAL NOT NULL DEFAULT 0
+            red REAL NOT NULL DEFAULT 0,
+            home_shots REAL NOT NULL DEFAULT 0,
+            away_shots REAL NOT NULL DEFAULT 0,
+            home_shots_on REAL NOT NULL DEFAULT 0,
+            away_shots_on REAL NOT NULL DEFAULT 0,
+            home_dangerous REAL NOT NULL DEFAULT 0,
+            away_dangerous REAL NOT NULL DEFAULT 0,
+            home_xg REAL NOT NULL DEFAULT 0,
+            away_xg REAL NOT NULL DEFAULT 0,
+            home_corners REAL NOT NULL DEFAULT 0,
+            away_corners REAL NOT NULL DEFAULT 0,
+            home_fouls REAL NOT NULL DEFAULT 0,
+            away_fouls REAL NOT NULL DEFAULT 0,
+            home_yellow REAL NOT NULL DEFAULT 0,
+            away_yellow REAL NOT NULL DEFAULT 0,
+            home_red REAL NOT NULL DEFAULT 0,
+            away_red REAL NOT NULL DEFAULT 0
         )
     """)
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(live_match_snapshots)")}
+    for column in (
+        "home_shots", "away_shots", "home_shots_on", "away_shots_on",
+        "home_dangerous", "away_dangerous", "home_xg", "away_xg",
+        "home_corners", "away_corners", "home_fouls", "away_fouls",
+        "home_yellow", "away_yellow", "home_red", "away_red",
+    ):
+        if column not in existing:
+            conn.execute(
+                f"ALTER TABLE live_match_snapshots ADD COLUMN {column} REAL NOT NULL DEFAULT 0"
+            )
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_live_snapshots_fixture_time
         ON live_match_snapshots(fixture_id, captured_at)
@@ -91,6 +118,22 @@ def record_live_snapshot(fixture_id, minute, stats, home_goals=0, away_goals=0, 
         _total(stats, "fouls", "total fouls"),
         _total(stats, "yellow cards", "yellow card"),
         _total(stats, "red cards"),
+        _num((stats.get("home") or {}).get("total shots")),
+        _num((stats.get("away") or {}).get("total shots")),
+        _num((stats.get("home") or {}).get("shots on goal")),
+        _num((stats.get("away") or {}).get("shots on goal")),
+        _num((stats.get("home") or {}).get("dangerous attacks")),
+        _num((stats.get("away") or {}).get("dangerous attacks")),
+        _num((stats.get("home") or {}).get("expected goals")),
+        _num((stats.get("away") or {}).get("expected goals")),
+        _num((stats.get("home") or {}).get("corner kicks")),
+        _num((stats.get("away") or {}).get("corner kicks")),
+        _num((stats.get("home") or {}).get("fouls")),
+        _num((stats.get("away") or {}).get("fouls")),
+        _num((stats.get("home") or {}).get("yellow cards")),
+        _num((stats.get("away") or {}).get("yellow cards")),
+        _num((stats.get("home") or {}).get("red cards")),
+        _num((stats.get("away") or {}).get("red cards")),
     )
     try:
         with _database() as conn:
@@ -104,8 +147,12 @@ def record_live_snapshot(fixture_id, minute, stats, home_goals=0, away_goals=0, 
             conn.execute("""
                 INSERT INTO live_match_snapshots (
                     fixture_id,captured_at,minute,home_goals,away_goals,
-                    shots,shots_on,dangerous,xg,corners,fouls,yellow,red
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    shots,shots_on,dangerous,xg,corners,fouls,yellow,red,
+                    home_shots,away_shots,home_shots_on,away_shots_on,
+                    home_dangerous,away_dangerous,home_xg,away_xg,
+                    home_corners,away_corners,home_fouls,away_fouls,
+                    home_yellow,away_yellow,home_red,away_red
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, row)
             conn.execute(
                 "DELETE FROM live_match_snapshots WHERE captured_at < ?",
@@ -141,6 +188,10 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
         "two_or_more_goals": None,
         "card_pressure": 0.0,
         "corner_pressure": 0.0,
+        "home_deltas": {},
+        "away_deltas": {},
+        "home_attack_index": 0.0,
+        "away_attack_index": 0.0,
     }
     if not fixture_id:
         return result
@@ -149,7 +200,11 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
         with _connect() as conn:
             baseline = conn.execute("""
                 SELECT captured_at, home_goals, away_goals, shots, shots_on, dangerous, xg,
-                       corners, fouls, yellow, red
+                       corners, fouls, yellow, red,
+                       home_shots,away_shots,home_shots_on,away_shots_on,
+                       home_dangerous,away_dangerous,home_xg,away_xg,
+                       home_corners,away_corners,home_fouls,away_fouls,
+                       home_yellow,away_yellow,home_red,away_red
                 FROM live_match_snapshots
                 WHERE fixture_id=? AND captured_at<=? AND captured_at>=?
                 ORDER BY captured_at ASC LIMIT 1
@@ -180,6 +235,55 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
     result["ready"] = True
     result["window_minutes"] = round(window_minutes, 2)
     result["deltas"] = {key: round(value, 2) for key, value in deltas.items()}
+
+    team_keys = ("shots", "shots_on", "dangerous", "xg", "corners", "fouls", "yellow", "red")
+    home_columns = ("home_shots", "home_shots_on", "home_dangerous", "home_xg",
+                    "home_corners", "home_fouls", "home_yellow", "home_red")
+    away_columns = ("away_shots", "away_shots_on", "away_dangerous", "away_xg",
+                    "away_corners", "away_fouls", "away_yellow", "away_red")
+    team_current = {
+        "home": {
+            "shots": _num((stats.get("home") or {}).get("total shots")),
+            "shots_on": _num((stats.get("home") or {}).get("shots on goal")),
+            "dangerous": _num((stats.get("home") or {}).get("dangerous attacks")),
+            "xg": _num((stats.get("home") or {}).get("expected goals")),
+            "corners": _num((stats.get("home") or {}).get("corner kicks")),
+            "fouls": _num((stats.get("home") or {}).get("fouls")),
+            "yellow": _num((stats.get("home") or {}).get("yellow cards")),
+            "red": _num((stats.get("home") or {}).get("red cards")),
+        },
+        "away": {
+            "shots": _num((stats.get("away") or {}).get("total shots")),
+            "shots_on": _num((stats.get("away") or {}).get("shots on goal")),
+            "dangerous": _num((stats.get("away") or {}).get("dangerous attacks")),
+            "xg": _num((stats.get("away") or {}).get("expected goals")),
+            "corners": _num((stats.get("away") or {}).get("corner kicks")),
+            "fouls": _num((stats.get("away") or {}).get("fouls")),
+            "yellow": _num((stats.get("away") or {}).get("yellow cards")),
+            "red": _num((stats.get("away") or {}).get("red cards")),
+        },
+    }
+    home_deltas = {
+        key: max(0.0, team_current["home"][key] - _num(baseline[11 + i]))
+        for i, key in enumerate(team_keys)
+    }
+    away_deltas = {
+        key: max(0.0, team_current["away"][key] - _num(baseline[19 + i]))
+        for i, key in enumerate(team_keys)
+    }
+    result["home_deltas"] = {key: round(value, 2) for key, value in home_deltas.items()}
+    result["away_deltas"] = {key: round(value, 2) for key, value in away_deltas.items()}
+
+    def _team_attack(values):
+        raw = (
+            values["shots"] * 5.0 + values["shots_on"] * 15.0
+            + values["dangerous"] * 0.30 + values["xg"] * 35.0
+            + values["corners"] * 8.0
+        )
+        return round(min(100.0, raw * (5.0 / max(2.0, window_minutes))), 1)
+
+    result["home_attack_index"] = _team_attack(home_deltas)
+    result["away_attack_index"] = _team_attack(away_deltas)
 
     attack_index = (
         deltas["shots"] * 5.0
