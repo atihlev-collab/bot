@@ -2,7 +2,7 @@
 # MAIN V3
 # CLEAN BETTING SYSTEM
 # =========================================================
-Йфхйхгхх
+
 import requests
 import sqlite3
 import asyncio
