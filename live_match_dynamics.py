@@ -192,6 +192,9 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
         "away_deltas": {},
         "home_attack_index": 0.0,
         "away_attack_index": 0.0,
+        "recent_5m_ready": False,
+        "recent_5m_window_minutes": 0.0,
+        "recent_5m_deltas": {key: 0.0 for key in current},
     }
     if not fixture_id:
         return result
@@ -213,6 +216,22 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
                 now - MIN_DYNAMICS_AGE_SECONDS,
                 now - DYNAMICS_WINDOW_SECONDS,
                 now - 600.0,
+            )).fetchone()
+            recent_5m_baseline = conn.execute("""
+                SELECT captured_at, home_goals, away_goals, shots, shots_on, dangerous, xg,
+                       corners, fouls, yellow, red,
+                       home_shots,away_shots,home_shots_on,away_shots_on,
+                       home_dangerous,away_dangerous,home_xg,away_xg,
+                       home_corners,away_corners,home_fouls,away_fouls,
+                       home_yellow,away_yellow,home_red,away_red
+                FROM live_match_snapshots
+                WHERE fixture_id=? AND captured_at<=? AND captured_at>=?
+                ORDER BY ABS(captured_at - ?) ASC LIMIT 1
+            """, (
+                int(fixture_id),
+                now - 240.0,
+                now - 330.0,
+                now - 300.0,
             )).fetchone()
     except (sqlite3.Error, TypeError, ValueError):
         return result
@@ -236,6 +255,21 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
     result["ready"] = True
     result["window_minutes"] = round(window_minutes, 2)
     result["deltas"] = {key: round(value, 2) for key, value in deltas.items()}
+
+    # Independent rolling window for the latest ~5 minutes. With one snapshot
+    # per minute, accept a baseline 4–5.5 minutes old and fail closed otherwise.
+    if recent_5m_baseline:
+        recent_5m_age = max(1.0, now - float(recent_5m_baseline[0]))
+        if 240.0 <= recent_5m_age <= 330.0:
+            recent_5m_values = {
+                key: max(0.0, current[key] - _num(recent_5m_baseline[index + 3]))
+                for index, key in enumerate(old_keys)
+            }
+            result["recent_5m_ready"] = True
+            result["recent_5m_window_minutes"] = round(recent_5m_age / 60.0, 2)
+            result["recent_5m_deltas"] = {
+                key: round(value, 2) for key, value in recent_5m_values.items()
+            }
 
     team_keys = ("shots", "shots_on", "dangerous", "xg", "corners", "fouls", "yellow", "red")
     home_columns = ("home_shots", "home_shots_on", "home_dangerous", "home_xg",
