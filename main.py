@@ -103,52 +103,43 @@ betano_market_cache = {}
 # =========================================================
 
 def init_database():
-
-    conn = sqlite3.connect(
-        "v3_ai.db"
-    )
-
+    conn = sqlite3.connect("v3_ai.db")
     cursor = conn.cursor()
 
     cursor.execute("""
-
-    CREATE TABLE IF NOT EXISTS signals (
-
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-        fixture_id INTEGER,
-
-        country TEXT,
-        league TEXT,
-
-        home_team TEXT,
-        away_team TEXT,
-
-        market TEXT,
-
-        odd REAL,
-
-        confidence REAL,
-
-        result TEXT,
-
-        created_at TEXT
-
-    )
-
+        CREATE TABLE IF NOT EXISTS signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fixture_id INTEGER,
+            country TEXT,
+            league TEXT,
+            home_team TEXT,
+            away_team TEXT,
+            market TEXT,
+            odd REAL,
+            confidence REAL,
+            result TEXT,
+            created_at TEXT
+        )
     """)
 
+    # Keep the legacy table intact for historical records. The new table
+    # permits multiple distinct LIVE markets from the same fixture per day.
     cursor.execute("""
-    CREATE TABLE IF NOT EXISTS live_signal_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        fixture_id INTEGER NOT NULL,
-        market TEXT NOT NULL,
-        signal_date TEXT NOT NULL,
-        sent_at TEXT NOT NULL,
-        UNIQUE(fixture_id, signal_date)
-    )
+        CREATE TABLE IF NOT EXISTS live_signal_log_multi (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fixture_id INTEGER NOT NULL,
+            market TEXT NOT NULL,
+            signal_date TEXT NOT NULL,
+            sent_at TEXT NOT NULL,
+            UNIQUE(fixture_id, market, signal_date)
+        )
     """)
-
+    cursor.execute("""
+        INSERT OR IGNORE INTO live_signal_log_multi
+            (fixture_id, market, signal_date, sent_at)
+        SELECT fixture_id, market, signal_date, sent_at
+        FROM live_signal_log
+    """)
     conn.commit()
     conn.close()
 
@@ -9500,95 +9491,82 @@ def prematch_loop():
 # =========================================================
 
 def live_loop():
-
     now = datetime.now(TZ)
     today = now.strftime("%Y-%m-%d")
 
     conn = sqlite3.connect("v3_ai.db")
     cur = conn.cursor()
     cur.execute(
-        "SELECT COUNT(*) FROM live_signal_log WHERE signal_date = ?",
-        (today,)
+        "SELECT COUNT(*) FROM live_signal_log_multi WHERE signal_date = ?",
+        (today,),
     )
     sent_today = int(cur.fetchone()[0] or 0)
     cur.execute(
-        "SELECT fixture_id FROM live_signal_log WHERE signal_date = ?",
-        (today,)
+        "SELECT fixture_id, market FROM live_signal_log_multi WHERE signal_date = ?",
+        (today,),
     )
-    already_sent_fixtures = {int(row[0]) for row in cur.fetchall()}
+    already_sent = {(int(row[0]), str(row[1])) for row in cur.fetchall()}
     conn.close()
 
     matches = get_live_matches()
     print(
-        f"Live matches: {len(matches)} | signals sent today: {sent_today} "
-        f"| daily limit: NONE | strict quality filters: ON"
+        f"LIVE SCAN | matches={len(matches)} | sent_today={sent_today} "
+        "| rolling_window=10m | prematch=OFF",
+        flush=True,
     )
-    print("LIVE SCAN START")
 
     candidates = []
     for match in matches:
         fixture_id = int(match["fixture"]["id"])
-        if fixture_id in already_sent_fixtures:
-            continue
+        signals = analyze_live_match(match) or []
+        for signal in signals:
+            if not isinstance(signal, (tuple, list)) or len(signal) < 4:
+                continue
+            market = str(signal[0])
+            if (fixture_id, market) in already_sent:
+                continue
 
-        signal = analyze_live_match(match)
-        if not signal:
-            continue
+            confidence = float(signal[1] or 0.0)
+            probability = float(signal[3] or 0.0)
+            quality_score = probability * 0.60 + confidence * 0.40
 
-        confidence = float(signal[1] or 0)
-        probability = float(signal[3] or 0)
-        quality_score = (probability * 0.60) + (confidence * 0.40)
+            # The analyzer has already applied the market-specific ten-minute
+            # gates. This is a final common quality floor, not a daily quota.
+            if (
+                quality_score < 82.0
+                or probability < 82.0
+                or confidence < 82.0
+            ):
+                print(
+                    "LIVE QUALITY REJECT:",
+                    match["teams"]["home"]["name"], "vs",
+                    match["teams"]["away"]["name"], market,
+                    f"quality={quality_score:.1f}",
+                    f"probability={probability:.1f}",
+                    flush=True,
+                )
+                continue
 
-        # No daily signal target or count-based restriction.
-        # Keep the stronger quality thresholds active for every LIVE signal.
-        min_quality = 92.0
-        min_probability = 90.0
-        min_confidence = 90.0
-
-        if (
-            quality_score < min_quality
-            or probability < min_probability
-            or confidence < min_confidence
-        ):
-            print(
-                "LIVE QUALITY REJECT:",
-                match["teams"]["home"]["name"],
-                "vs",
-                match["teams"]["away"]["name"],
-                signal[0],
-                f"quality={quality_score:.1f}",
-                f"probability={probability:.1f}",
-                f"confidence={confidence:.1f}",
-                f"required={min_quality:.1f}",
+            candidates.append(
+                (quality_score, probability, confidence, match, signal)
             )
-            continue
+            # Prevent duplicate candidates for the same market in this scan.
+            already_sent.add((fixture_id, market))
 
-        candidates.append((quality_score, probability, confidence, match, signal))
+    candidates.sort(
+        key=lambda item: (item[0], item[1], item[2]),
+        reverse=True,
+    )
 
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-
-    # No daily maximum: send every candidate that clears the quality gate.
-    # The threshold becomes stricter after approximately five signals.
     for quality_score, probability, confidence, match, signal in candidates:
-        # No daily target: every candidate is judged by the same strict filters.
-        min_quality = 92.0
-        min_probability = 90.0
-        min_confidence = 90.0
-        if (
-            quality_score < min_quality
-            or probability < min_probability
-            or confidence < min_confidence
-        ):
-            continue
-
         fixture_id = int(match["fixture"]["id"])
         home = match["teams"]["home"]["name"]
         away = match["teams"]["away"]["name"]
-        country = match["league"]["country"]
-        league = match["league"]["name"]
+        country = match["league"].get("country", "")
+        league = match["league"].get("name", "")
         minute = signal[2]
-        home_goals = match["goals"]["home"] or 0
-        away_goals = match["goals"]["away"] or 0
+        home_goals = match["goals"].get("home") or 0
+        away_goals = match["goals"].get("away") or 0
         market = str(signal[0])
 
         message = f"""🔥 LIVE SIGNAL
@@ -9614,6 +9592,8 @@ N/A (LIVE odds not used)
 {probability}%
 
 ⭐ Quality score: {quality_score:.1f}
+
+📈 Activity window: last 10 minutes
 """
 
         sent_ok = send_telegram(message)
@@ -9626,23 +9606,21 @@ N/A (LIVE odds not used)
         try:
             cur.execute(
                 """
-                INSERT OR IGNORE INTO live_signal_log
-                (fixture_id, market, signal_date, sent_at)
+                INSERT OR IGNORE INTO live_signal_log_multi
+                    (fixture_id, market, signal_date, sent_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                (fixture_id, market, today, sent_at)
+                (fixture_id, market, today, sent_at),
             )
             conn.commit()
             if cur.rowcount == 1:
-                already_sent_fixtures.add(fixture_id)
-                sent_live[f"live_{fixture_id}_{today}"] = time.time()
                 sent_today += 1
                 print(
                     "LIVE SIGNAL SENT:",
                     home, "vs", away, market,
                     f"quality={quality_score:.1f}",
                     f"daily_count={sent_today}",
-                    flush=True
+                    flush=True,
                 )
         finally:
             conn.close()
@@ -9662,12 +9640,9 @@ def _live_worker_loop():
 
 
 if __name__ == "__main__":
-
-    print("MAIN V3 STARTED")
-
+    print("MAIN V3 LIVE TEST MODE | PREMATCH DISABLED", flush=True)
     init_database()
 
-    # LIVE runs independently so PREMATCH work cannot delay the minute scan.
     live_worker = threading.Thread(
         target=_live_worker_loop,
         name="live-scanner-worker",
@@ -9675,19 +9650,7 @@ if __name__ == "__main__":
     )
     live_worker.start()
 
-    last_prematch_scan = 0
-
+    # Keep the process alive. PREMATCH functions remain in the repository
+    # but are deliberately not scheduled or executed in this test system.
     while True:
-
-        if time.time() - last_prematch_scan >= PREMATCH_SCAN_INTERVAL:
-
-            try:
-                check_prematch_results()
-                market_roi_report()
-                prematch_loop()
-            except Exception:
-                logging.exception("PREMATCH SCHEDULER ERROR")
-            finally:
-                last_prematch_scan = time.time()
-
-        time.sleep(30)
+        time.sleep(3600)
