@@ -142,9 +142,33 @@ def init_database():
             market TEXT NOT NULL,
             signal_date TEXT NOT NULL,
             sent_at TEXT NOT NULL,
+            minute INTEGER,
+            home_goals_at_signal INTEGER,
+            away_goals_at_signal INTEGER,
+            rule_score REAL,
+            result TEXT,
+            settled_at TEXT,
             UNIQUE(fixture_id, market, signal_date)
         )
     """)
+    # Safe in-place migration: retain every historical LIVE log row.
+    existing_columns = {
+        row[1] for row in cursor.execute(
+            "PRAGMA table_info(live_signal_log_multi)"
+        ).fetchall()
+    }
+    for column, definition in (
+        ("minute", "INTEGER"),
+        ("home_goals_at_signal", "INTEGER"),
+        ("away_goals_at_signal", "INTEGER"),
+        ("rule_score", "REAL"),
+        ("result", "TEXT"),
+        ("settled_at", "TEXT"),
+    ):
+        if column not in existing_columns:
+            cursor.execute(
+                f"ALTER TABLE live_signal_log_multi ADD COLUMN {column} {definition}"
+            )
     cursor.execute("""
         INSERT OR IGNORE INTO live_signal_log_multi
             (fixture_id, market, signal_date, sent_at)
@@ -9618,12 +9642,10 @@ def live_loop():
 💰 Odds:
 N/A (LIVE odds not used)
 
-💎 Confidence: {confidence}%
-
-🎯 Signal Score:
+🎯 Rule score:
 {probability}/90
 
-⭐ Quality score: {quality_score:.1f}
+ℹ️ Rule-based score, not a calibrated probability.
 
 📈 Activity window: last 10 minutes
 """
@@ -9639,10 +9661,18 @@ N/A (LIVE odds not used)
             cur.execute(
                 """
                 INSERT OR IGNORE INTO live_signal_log_multi
-                    (fixture_id, market, signal_date, sent_at)
-                VALUES (?, ?, ?, ?)
+                    (
+                        fixture_id, market, signal_date, sent_at,
+                        minute, home_goals_at_signal, away_goals_at_signal,
+                        rule_score
+                    )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (fixture_id, market, today, sent_at),
+                (
+                    fixture_id, market, today, sent_at,
+                    int(minute or 0), int(home_goals), int(away_goals),
+                    float(probability),
+                ),
             )
             conn.commit()
             if cur.rowcount == 1:
