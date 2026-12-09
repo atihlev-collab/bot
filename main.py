@@ -1364,16 +1364,18 @@ def analyze_live_match(fixture):
                 if isinstance(item, dict)
             )
 
-        # A complete, team-separated snapshot is mandatory before the
-        # rolling ten-minute window is evaluated.
+        # Require only the core counters used as the basis for rolling
+        # pressure. Dangerous Attacks is optional because API-Football does
+        # not provide it consistently across competitions. Missing values are
+        # treated as unavailable/zero by extract(), without blocking the match.
         core_stats_complete = all(
             _stat_present(side, name)
             for side in (home_stats, away_stats)
-            for name in ("Total Shots", "Shots on Goal", "Dangerous Attacks", "Corner Kicks")
+            for name in ("Total Shots", "Shots on Goal", "Corner Kicks")
         )
         if not core_stats_complete:
             print(
-                f"LIVE HOLD | fixture={fixture_id} | reason=incomplete team stats",
+                f"LIVE HOLD | fixture={fixture_id} | reason=missing essential shots/corners",
                 flush=True,
             )
             return []
@@ -9580,9 +9582,9 @@ def live_loop():
             # The analyzer has already applied the market-specific ten-minute
             # gates. This is a final common quality floor, not a daily quota.
             if (
-                quality_score < 82.0
-                or probability < 82.0
-                or confidence < 82.0
+                quality_score < 81.0
+                or probability < 81.0
+                or confidence < 81.0
             ):
                 print(
                     "LIVE QUALITY REJECT:",
