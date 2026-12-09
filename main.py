@@ -1536,17 +1536,42 @@ def analyze_live_match(fixture):
             ):
                 _add("⚽ UNDER 0.5 FIRST HALF GOALS (NO MORE GOALS BEFORE HT)", 84)
 
-        # 4) FIRST HALF OVER 1.5 CORNERS — corners are the key evidence;
-        # attacking activity confirms that pressure is still being generated.
+        # 4) FIRST HALF OVER 1.5 CORNERS — retain the existing ten-minute
+        # thresholds, but also require fresh activity in the latest five minutes.
+        # This prevents an earlier burst from qualifying after the match has cooled.
+        recent_5m = dynamics.get("recent_5m_deltas") or {}
+        recent_5m_ready = dynamics.get("recent_5m_ready") is True
+        recent_5m_active = (
+            recent_5m_ready
+            and recent_5m.get("shots", 0) >= 1
+            and (
+                recent_5m.get("dangerous", 0) >= 3
+                or recent_5m.get("shots_on", 0) >= 1
+                or recent_5m.get("corners", 0) >= 1
+            )
+        )
         if 29 <= minute <= 38 and goal_diff <= 2:
             if (
                 combined["corners"] >= 2
                 and combined["shots"] >= 2
                 and (combined["dangerous"] >= 6 or combined["shots_on"] >= 1)
+                and recent_5m_active
             ):
                 if betano_live_market_available(fixture_id, "FH_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.2) + min(3, total_pressure * 0.04)
                     _add("🚩 FIRST HALF OVER 1.5 CORNERS", p)
+            elif not recent_5m_ready:
+                print(
+                    f"LIVE HOLD | fixture={fixture_id} | market=FIRST_HALF_OVER_1_5_CORNERS | "
+                    "reason=recent_5m_window_not_ready",
+                    flush=True,
+                )
+            elif not recent_5m_active:
+                print(
+                    f"LIVE HOLD | fixture={fixture_id} | market=FIRST_HALF_OVER_1_5_CORNERS | "
+                    f"reason=no_fresh_5m_activity | recent_5m={recent_5m}",
+                    flush=True,
+                )
 
         # 5) OVER 1.5 NEXT CARDS — define recent cards from rolling yellow/red
         # deltas. Require active foul/card evidence, not a cumulative match total.
