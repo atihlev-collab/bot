@@ -1448,54 +1448,67 @@ def analyze_live_match(fixture):
 
         signals = []
 
-        def _add(market, probability):
-            probability = round(max(0.0, min(90.0, float(probability))), 1)
-            if probability >= 82.0:
-                signals.append((market, probability, minute, probability))
+        def _add(market, quality_score):
+            # This is a rule-based quality score, not a statistically calibrated probability.
+            quality_score = round(max(0.0, min(90.0, float(quality_score))), 1)
+            if quality_score >= 82.0:
+                signals.append((market, quality_score, minute, quality_score))
 
-        # 1) NEXT GOAL HOME / AWAY — directional pressure, not match-wide totals.
+        # 1) NEXT GOAL HOME / AWAY — directional pressure with several valid
+        # supporting routes. Corners are useful evidence, not a mandatory condition.
         if 25 <= minute <= 78 and goal_activity_ok:
+            home_support = sum((
+                h["shots_on"] >= 1,
+                h["xg"] >= 0.08,
+                h["corners"] >= 1,
+                h["dangerous"] >= 8,
+            ))
             if (
-                h["corners"] >= 2
-                and h["shots"] >= 4
-                and h["dangerous"] >= 6
-                and h["shots_on"] >= 1
-                and home_pressure >= 42
-                and home_pressure >= away_pressure + 10
-                and (h["xg"] >= 0.10 or h["shots_on"] >= 2)
-                and not (goal_diff >= 3 and home_pressure < 60)
+                h["shots"] >= 3
+                and home_pressure >= 30
+                and home_pressure >= away_pressure + 8
+                and home_support >= 2
+                and not (goal_diff >= 3 and (home_pressure < 55 or home_pressure < away_pressure + 15))
             ):
-                p = 76 + min(7, home_pressure * 0.08) + min(5, h["shots_on"] * 1.5)
+                p = 81 + min(5, max(0, home_pressure - 30) * 0.08) + min(3, h["shots_on"] * 1.2) + min(1, max(0, home_pressure - away_pressure - 8) * 0.04)
                 _add("🎯 NEXT GOAL HOME", p)
 
+            away_support = sum((
+                a["shots_on"] >= 1,
+                a["xg"] >= 0.08,
+                a["corners"] >= 1,
+                a["dangerous"] >= 8,
+            ))
             if (
-                a["corners"] >= 2
-                and a["shots"] >= 4
-                and a["dangerous"] >= 6
-                and a["shots_on"] >= 1
-                and away_pressure >= 42
-                and away_pressure >= home_pressure + 10
-                and (a["xg"] >= 0.10 or a["shots_on"] >= 2)
-                and not (goal_diff >= 3 and away_pressure < 60)
+                a["shots"] >= 3
+                and away_pressure >= 30
+                and away_pressure >= home_pressure + 8
+                and away_support >= 2
+                and not (goal_diff >= 3 and (away_pressure < 55 or away_pressure < home_pressure + 15))
             ):
-                p = 76 + min(7, away_pressure * 0.08) + min(5, a["shots_on"] * 1.5)
+                p = 81 + min(5, max(0, away_pressure - 30) * 0.08) + min(3, a["shots_on"] * 1.2) + min(1, max(0, away_pressure - home_pressure - 8) * 0.04)
                 _add("🎯 NEXT GOAL AWAY", p)
 
-        # 2) OVER 0.5 FIRST-HALF GOALS — recent combined attacking wave.
+        # 2) OVER 0.5 FIRST-HALF GOALS — active combined attack, without
+        # requiring every available statistic to be high at the same time.
         if 20 <= minute <= 40 and goal_activity_ok and not red_in_window:
+            first_half_support = sum((
+                combined["dangerous"] >= 8,
+                combined["xg"] >= 0.12,
+                combined["corners"] >= 1,
+                best_pressure >= 24,
+            ))
             if (
-                combined["shots"] >= 6
-                and combined["shots_on"] >= 2
-                and combined["dangerous"] >= 12
-                and combined["corners"] >= 1
-                and combined["xg"] >= 0.20
-                and total_pressure >= 48
-                and best_pressure >= 28
+                combined["shots"] >= 4
+                and combined["shots_on"] >= 1
+                and total_pressure >= 30
+                and first_half_support >= 2
             ):
-                p = 77 + min(6, total_pressure * 0.045) + min(5, combined["shots_on"] * 1.1)
+                p = 81 + min(5, total_pressure * 0.07) + min(3, combined["shots_on"] * 0.8)
                 _add("⚽ OVER 0.5 FIRST HALF GOALS (GOAL BEFORE HALF-TIME)", p)
 
-        # 3) UNDER 0.5 FIRST-HALF GOALS — both teams quiet in the same window.
+        # 3) UNDER 0.5 FIRST-HALF GOALS — intentionally conservative:
+        # both teams must be quiet across the complete rolling window.
         if 29 <= minute <= 36 and not red_in_window:
             if (
                 combined["shots"] <= 1
@@ -1508,57 +1521,67 @@ def analyze_live_match(fixture):
             ):
                 _add("⚽ UNDER 0.5 FIRST HALF GOALS (NO MORE GOALS BEFORE HT)", 84)
 
-        # 4) FIRST HALF OVER 1.5 CORNERS — corners must be recent, not cumulative.
+        # 4) FIRST HALF OVER 1.5 CORNERS — corners are the key evidence;
+        # attacking activity confirms that pressure is still being generated.
         if 29 <= minute <= 38 and goal_diff <= 2:
             if (
                 combined["corners"] >= 2
-                and combined["shots"] >= 4
-                and combined["dangerous"] >= 8
-                and total_pressure >= 34
+                and combined["shots"] >= 2
+                and (combined["dangerous"] >= 6 or combined["shots_on"] >= 1)
             ):
                 if betano_live_market_available(fixture_id, "FH_CORNERS") is True:
-                    p = 77 + min(8, combined["corners"] * 1.5) + min(4, total_pressure * 0.035)
+                    p = 81 + min(5, combined["corners"] * 1.2) + min(3, total_pressure * 0.04)
                     _add("🚩 FIRST HALF OVER 1.5 CORNERS", p)
 
-        # 5) OVER 1.5 NEXT CARDS — recent fouls and bookings only.
+        # 5) OVER 1.5 NEXT CARDS — define recent cards from rolling yellow/red
+        # deltas. Require active foul/card evidence, not a cumulative match total.
+        recent_cards = combined["yellow"] + combined["red"]
         if 70 <= minute <= 78 and goal_diff <= 2:
-            if (
-                combined["fouls"] >= 8
-                and recent_cards >= 2
-                and (combined["yellow"] >= 2 or (combined["yellow"] >= 1 and combined["fouls"] >= 12))
-            ):
-                p = 76 + min(8, combined["fouls"] * 0.45) + min(5, recent_cards * 2.0)
+            card_activity = (
+                combined["fouls"] >= 5
+                and (
+                    recent_cards >= 2
+                    or (recent_cards >= 1 and combined["fouls"] >= 8)
+                )
+            )
+            if card_activity:
+                p = 81 + min(5, combined["fouls"] * 0.25) + min(4, recent_cards * 1.5)
                 if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
                     _add("🟨 OVER 1.5 NEXT CARDS", p)
 
-        # 7) OVER 1.5 REMAINING GOALS — very strong recent attacking activity.
+        # 6) OVER 1.5 REMAINING GOALS — requires multiple clear attacking
+        # indicators, but not every statistic to cross a separate high threshold.
         if 25 <= minute <= 60 and goal_activity_ok and not red_in_window:
+            remaining_support = sum((
+                combined["dangerous"] >= 16,
+                combined["xg"] >= 0.30,
+                combined["corners"] >= 2,
+                best_pressure >= 30,
+            ))
             if (
-                combined["shots"] >= 10
-                and combined["shots_on"] >= 5
-                and combined["dangerous"] >= 24
-                and combined["xg"] >= 0.45
-                and combined["corners"] >= 3
-                and total_pressure >= 75
-                and best_pressure >= 38
-                and not (goal_diff >= 3 and total_pressure < 90)
+                combined["shots"] >= 7
+                and combined["shots_on"] >= 3
+                and total_pressure >= 55
+                and remaining_support >= 3
+                and not (goal_diff >= 3 and total_pressure < 75)
             ):
-                p = 77 + min(8, total_pressure * 0.035) + min(5, combined["shots_on"] * 0.8)
+                p = 81 + min(5, total_pressure * 0.04) + min(3, combined["shots_on"] * 0.5)
                 _add("🚀 OVER 1.5 REMAINING GOALS", p)
 
-        # 8) OVER 1.5 NEXT CORNERS — recent corner pressure in the last ten minutes.
+        # 7) OVER 1.5 NEXT CORNERS — at least one recent corner plus
+        # continued attacking pressure; do not demand four simultaneous totals.
         if 72 <= minute <= 78 and goal_diff <= 2:
             if (
-                combined["corners"] >= 2
-                and combined["shots"] >= 5
-                and combined["dangerous"] >= 12
-                and total_pressure >= 42
+                combined["corners"] >= 1
+                and combined["shots"] >= 3
+                and (combined["dangerous"] >= 8 or combined["shots_on"] >= 1)
+                and total_pressure >= 25
             ):
                 if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
-                    p = 77 + min(8, combined["corners"] * 1.4) + min(5, total_pressure * 0.04)
+                    p = 81 + min(5, combined["corners"] * 1.5) + min(3, total_pressure * 0.04)
                     _add("🚩 OVER 1.5 NEXT CORNERS", p)
 
-        # 10) UNDER 0.5 REMAINING GOALS — a ten-minute cooling period.
+        # 8) UNDER 0.5 REMAINING GOALS — keep a strict cooling requirement.
         if 70 <= minute <= 80:
             if (
                 combined["shots"] <= 1
@@ -1571,17 +1594,21 @@ def analyze_live_match(fixture):
             ):
                 _add("⚽ UNDER 0.5 GOALS (NO MORE GOALS)", 84)
 
-        # 11) LATE GOAL — keep the market, but require a new ten-minute attack wave.
+        # 9) LATE GOAL — a fresh attack wave with at least one direct threat
+        # and support from two other indicators.
         if 75 <= minute <= 85 and goal_activity_ok and not red_in_window and goal_diff <= 1:
+            late_support = sum((
+                combined["dangerous"] >= 10,
+                combined["xg"] >= 0.15,
+                combined["corners"] >= 1,
+                total_pressure >= 32,
+            ))
             if (
-                combined["shots"] >= 5
-                and combined["shots_on"] >= 2
-                and combined["dangerous"] >= 14
-                and combined["xg"] >= 0.25
-                and combined["corners"] >= 1
-                and total_pressure >= 48
+                combined["shots"] >= 4
+                and combined["shots_on"] >= 1
+                and late_support >= 2
             ):
-                p = 78 + min(7, total_pressure * 0.04) + min(5, combined["shots_on"] * 0.9)
+                p = 81 + min(5, total_pressure * 0.05) + min(3, combined["shots_on"] * 1.0)
                 _add("🔥 LATE GOAL", p)
 
         print(
