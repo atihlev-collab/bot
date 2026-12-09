@@ -1395,8 +1395,8 @@ def analyze_live_match(fixture):
         window_minutes = float(dynamics.get("window_minutes") or 0.0)
         if (
             dynamics.get("ready") is not True
-            or window_minutes < 9.0
-            or window_minutes > 11.0
+            or window_minutes < 9.5
+            or window_minutes > 10.5
         ):
             print(
                 f"LIVE HOLD | fixture={fixture_id} | minute={minute} | "
