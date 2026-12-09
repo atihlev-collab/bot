@@ -1301,203 +1301,45 @@ def calculate_card_pressure(
 # =========================================================
 
 def analyze_live_match(fixture):
+    """
+    LIVE-only signal engine. Every market is qualified exclusively from
+    team-level deltas measured over the rolling ten-minute window.
+    Cumulative match totals are deliberately not used as signal evidence.
+    """
     try:
-        fixture_id = fixture["fixture"]["id"]
-        minute = fixture["fixture"]["status"].get("elapsed") or 0
-
-        if minute < 25 or minute > 90:
-            return None
+        fixture_id = int(fixture["fixture"]["id"])
+        minute = int(fixture["fixture"]["status"].get("elapsed") or 0)
+        if minute < 20 or minute > 90:
+            return []
 
         home_team = fixture["teams"]["home"]["name"]
         away_team = fixture["teams"]["away"]["name"]
         country = fixture["league"].get("country", "")
-
         league_name = fixture["league"].get("name", "")
         check_text = f"{country} {league_name} {home_team} {away_team}".lower()
         blocked_live = [
-            "reserve", "reserves", "women", "woman", "female",
-            "ladies", "femenina", "feminine", "feminin", "femminile",
-            "frauen", "damen", "feminino",
-            "u17", "u18", "u19", "u20", "u21", "u22", "u23",
-            "russia", "belarus"
+            "reserve", "reserves", "women", "woman", "female", "ladies",
+            "femenina", "feminine", "feminin", "femminile", "frauen",
+            "damen", "feminino", "u17", "u18", "u19", "u20", "u21",
+            "u22", "u23", "russia", "belarus",
         ]
-
-        if country in ["Russia", "Belarus"]:
-            return None
-
-        if any(word in check_text for word in blocked_live):
-            print("LIVE BLOCKED MATCH:", home_team, away_team, league_name)
-            return None
-
+        if country in ("Russia", "Belarus") or any(x in check_text for x in blocked_live):
+            return []
         if home_team.strip().lower().endswith((" w", " women", " ladies")):
-            return None
+            return []
         if away_team.strip().lower().endswith((" w", " women", " ladies")):
-            return None
+            return []
 
         stats = get_statistics(fixture_id)
+        if not isinstance(stats, list) or len(stats) < 2:
+            return []
+        home_stats, away_stats = stats[0], stats[1]
+        home_score = fixture["goals"].get("home") or 0
+        away_score = fixture["goals"].get("away") or 0
+        goal_diff = abs(home_score - away_score)
 
-        print("LIVE STATS:", fixture_id, len(stats))
-
-        if len(stats) < 2:
-            return None
-
-        home_stats = stats[0]
-        away_stats = stats[1]
-
-        home = fixture["goals"].get("home", 0) or 0
-        away = fixture["goals"].get("away", 0) or 0
-        total = home + away
-        goal_diff = abs(home - away)
-
-        home_red = extract(home_stats, "Red Cards")
-        away_red = extract(away_stats, "Red Cards")
-        home_shots_on = extract(home_stats, "Shots on Goal")
-        away_shots_on = extract(away_stats, "Shots on Goal")
-        home_total_shots = extract(home_stats, "Total Shots")
-        away_total_shots = extract(away_stats, "Total Shots")
-        home_corners = extract(home_stats, "Corner Kicks")
-        away_corners = extract(away_stats, "Corner Kicks")
-        home_fouls = extract(home_stats, "Fouls")
-        away_fouls = extract(away_stats, "Fouls")
-        home_yellow = extract(home_stats, "Yellow Cards")
-        away_yellow = extract(away_stats, "Yellow Cards")
-        home_xg = extract(home_stats, "Expected Goals")
-        away_xg = extract(away_stats, "Expected Goals")
-
-        home_pressure = calculate_pressure(home_stats)
-        away_pressure = calculate_pressure(away_stats)
-
-        home_form = get_team_form(
-            fixture["teams"]["home"]["id"],
-            venue="home"
-        )
-        away_form = get_team_form(
-            fixture["teams"]["away"]["id"],
-            venue="away"
-        )
-
-        # Small form adjustment. Live statistics remain the main signal.
-        if home_form:
-            form_bonus = (
-                home_form["form_pct"] * 0.40
-                + home_form["recent_form_pct"] * 0.30
-                + home_form["unbeaten_pct"] * 0.20
-                + (home_form["avg_scored"] * 100 / 3) * 0.10
-            )
-            home_pressure += min(12, round(form_bonus / 10))
-
-        if away_form:
-            form_bonus = (
-                away_form["form_pct"] * 0.40
-                + away_form["recent_form_pct"] * 0.30
-                + away_form["unbeaten_pct"] * 0.20
-                + (away_form["avg_scored"] * 100 / 3) * 0.10
-            )
-            away_pressure += min(12, round(form_bonus / 10))
-
-        # xG adjustment.
-        if home_xg >= 1.5:
-            home_pressure += 8
-        elif home_xg >= 0.9:
-            home_pressure += 4
-
-        if away_xg >= 1.5:
-            away_pressure += 8
-        elif away_xg >= 0.9:
-            away_pressure += 4
-
-        # Red cards strongly change the game state.
-        if home_red > away_red:
-            home_pressure -= 25
-            away_pressure += 15
-        elif away_red > home_red:
-            away_pressure -= 25
-            home_pressure += 15
-
-        # Team leading comfortably often reduces attacking urgency.
-        if goal_diff >= 2 and minute >= 60:
-            if home > away:
-                home_pressure -= 8
-                away_pressure += 5
-            else:
-                away_pressure -= 8
-                home_pressure += 5
-
-        home_pressure = max(0, min(100, home_pressure))
-        away_pressure = max(0, min(100, away_pressure))
-
-        best_pressure = max(home_pressure, away_pressure)
-        pressure_diff = abs(home_pressure - away_pressure)
-        total_shots_on = home_shots_on + away_shots_on
-        total_shots = home_total_shots + away_total_shots
-        total_corners = home_corners + away_corners
-        total_fouls = home_fouls + away_fouls
-        total_cards = home_yellow + away_yellow
-
-        # Build the normalized cumulative-stat snapshot used by main-v4's
-        # rolling LIVE dynamics engine. This runs on every scan, before any
-        # market can return early, so the history is not limited to UNDER 0.5.
-        dynamics_stats = {
-            "home": {
-                "total shots": home_total_shots,
-                "shots on goal": home_shots_on,
-                "dangerous attacks": extract(home_stats, "Dangerous Attacks"),
-                "expected goals": home_xg,
-                "corner kicks": home_corners,
-                "fouls": home_fouls,
-                "yellow cards": home_yellow,
-                "red cards": home_red,
-            },
-            "away": {
-                "total shots": away_total_shots,
-                "shots on goal": away_shots_on,
-                "dangerous attacks": extract(away_stats, "Dangerous Attacks"),
-                "expected goals": away_xg,
-                "corner kicks": away_corners,
-                "fouls": away_fouls,
-                "yellow cards": away_yellow,
-                "red cards": away_red,
-            },
-        }
-        record_live_snapshot(
-            fixture_id, minute, dynamics_stats, home, away
-        )
-        live_dynamics = evaluate_match_dynamics(
-            fixture_id, minute, dynamics_stats, home, away
-        )
-
-        print(
-            "LIVE ENGINE:", home_team, away_team,
-            "MIN=", minute,
-            "SCORE=", home, away,
-            "PRESS=", home_pressure, away_pressure,
-            "SOT=", home_shots_on, away_shots_on,
-            "SHOTS=", home_total_shots, away_total_shots,
-            "CORNERS=", home_corners, away_corners,
-            "XG=", home_xg, away_xg,
-            "CARDS=", total_cards,
-            "FOULS=", total_fouls
-        )
-
-        # =========================================================
-        # UNDER 0.5 FIRST-HALF GOALS — STRICT HIGH-SELECTIVITY GATE
-        # 30-35 minutes only. Require both teams to be quiet, complete
-        # stats, and a confirmed cooling trend over the rolling window.
-        # =========================================================
-        fh_deltas = live_dynamics.get("deltas") or {}
-        fh_window_minutes = float(live_dynamics.get("window_minutes") or 0.0)
-        fh_total_xg = home_xg + away_xg
-        fh_under_probability = 96.0
-        fh_under_probability -= best_pressure * 0.16
-        fh_under_probability -= total_shots * 0.90
-        fh_under_probability -= total_shots_on * 2.20
-        fh_under_probability -= total_corners * 1.00
-        fh_under_probability -= fh_total_xg * 8.0
-        fh_under_probability = round(
-            max(0.0, min(82.0, fh_under_probability)), 1
-        )
-
-        def _fh_has_stat(team_stats, wanted):
+        def _stat_present(team_stats, name):
+            wanted = name.strip().lower()
             return any(
                 str(item.get("type") or "").strip().lower() == wanted
                 and item.get("value") not in (None, "")
@@ -1505,531 +1347,260 @@ def analyze_live_match(fixture):
                 if isinstance(item, dict)
             )
 
-        fh_stats_complete = all(
-            _fh_has_stat(side, wanted)
+        # A complete, team-separated snapshot is mandatory before the
+        # rolling ten-minute window is evaluated.
+        core_stats_complete = all(
+            _stat_present(side, name)
             for side in (home_stats, away_stats)
-            for wanted in ("total shots", "shots on goal", "dangerous attacks")
+            for name in ("Total Shots", "Shots on Goal", "Dangerous Attacks", "Corner Kicks")
         )
-
-        # Use team-by-team values as well as totals: low combined stats must
-        # not hide one side applying sustained pressure.
-        fh_max_team_pressure = max(home_pressure, away_pressure)
-        fh_max_team_shots = max(home_total_shots, away_total_shots)
-        fh_max_team_sot = max(home_shots_on, away_shots_on)
-        fh_max_team_corners = max(home_corners, away_corners)
-        fh_attack_index = float(live_dynamics.get("attack_index", 100) or 0.0)
-        fh_delta_shots = float(
-            fh_deltas.get("shots", 99)
-            if fh_deltas.get("shots") is not None else 99
-        )
-        fh_delta_sot = float(
-            fh_deltas.get("shots_on", 99)
-            if fh_deltas.get("shots_on") is not None else 99
-        )
-        fh_delta_dangerous = float(
-            fh_deltas.get("dangerous", 99)
-            if fh_deltas.get("dangerous") is not None else 99
-        )
-        fh_delta_xg = float(
-            fh_deltas.get("xg", 99)
-            if fh_deltas.get("xg") is not None else 99
-        )
-
-        fh_under_gate_failed = (
-            not (29 <= minute <= 36)
-            or home_red > 0
-            or away_red > 0
-            # Very low combined attacking output.
-            or total_shots > 4
-            or total_shots_on > 1
-            or total_corners > 2
-            or fh_total_xg > 0.50
-            or best_pressure > 45
-            # Neither side may be individually active.
-            or fh_max_team_pressure > 45
-            or fh_max_team_shots > 3
-            or fh_max_team_sot > 1
-            or fh_max_team_corners > 2
-            # Probability and data-quality floor.
-            or fh_under_probability < 77
-            or not fh_stats_complete
-            # Require a real, quiet rolling window, not a one-off snapshot.
-            or not live_dynamics.get("ready")
-            or fh_window_minutes < 2.0
-            or not live_dynamics.get("cooling")
-            or fh_attack_index > 6.0
-            or fh_delta_shots > 1.0
-            or fh_delta_sot > 0.0
-            or fh_delta_dangerous >= 3.0
-            or fh_delta_xg >= 0.02
-        )
-        print(
-            f"LIVE FIRST-HALF UNDER 0.5 CHECK | fixture={fixture_id} | "
-            f"minute={minute} | probability={fh_under_probability:.1f} | "
-            f"pressure_home_away={home_pressure:.1f}/{away_pressure:.1f} | "
-            f"shots_home_away={home_total_shots}/{away_total_shots} | "
-            f"sot_home_away={home_shots_on}/{away_shots_on} | "
-            f"xg={fh_total_xg:.2f} | corners={total_corners} | "
-            f"window={fh_window_minutes:.1f} | ready={live_dynamics.get('ready')} | "
-            f"cooling={live_dynamics.get('cooling')} | "
-            f"attack_index={fh_attack_index:.1f} | deltas={fh_deltas} | "
-            f"stats_complete={fh_stats_complete} | "
-            f"gate_failed={fh_under_gate_failed}",
-            flush=True,
-        )
-        if not fh_under_gate_failed:
+        if not core_stats_complete:
             print(
-                f"LIVE FIRST-HALF UNDER 0.5 QUALIFIED | fixture={fixture_id} | "
-                f"minute={minute} | score={home}-{away} | "
-                f"probability={fh_under_probability:.1f}",
+                f"LIVE HOLD | fixture={fixture_id} | reason=incomplete team stats",
                 flush=True,
             )
+            return []
+
+        dynamics_stats = {
+            "home": {
+                "total shots": extract(home_stats, "Total Shots"),
+                "shots on goal": extract(home_stats, "Shots on Goal"),
+                "dangerous attacks": extract(home_stats, "Dangerous Attacks"),
+                "expected goals": extract(home_stats, "Expected Goals"),
+                "corner kicks": extract(home_stats, "Corner Kicks"),
+                "fouls": extract(home_stats, "Fouls"),
+                "yellow cards": extract(home_stats, "Yellow Cards"),
+                "red cards": extract(home_stats, "Red Cards"),
+            },
+            "away": {
+                "total shots": extract(away_stats, "Total Shots"),
+                "shots on goal": extract(away_stats, "Shots on Goal"),
+                "dangerous attacks": extract(away_stats, "Dangerous Attacks"),
+                "expected goals": extract(away_stats, "Expected Goals"),
+                "corner kicks": extract(away_stats, "Corner Kicks"),
+                "fouls": extract(away_stats, "Fouls"),
+                "yellow cards": extract(away_stats, "Yellow Cards"),
+                "red cards": extract(away_stats, "Red Cards"),
+            },
+        }
+        record_live_snapshot(
+            fixture_id, minute, dynamics_stats, home_score, away_score
+        )
+        dynamics = evaluate_match_dynamics(
+            fixture_id, minute, dynamics_stats, home_score, away_score
+        )
+
+        window_minutes = float(dynamics.get("window_minutes") or 0.0)
+        if (
+            dynamics.get("ready") is not True
+            or window_minutes < 9.0
+            or window_minutes > 11.0
+        ):
+            print(
+                f"LIVE HOLD | fixture={fixture_id} | minute={minute} | "
+                f"reason=need_full_10m_window | window={window_minutes:.1f}m",
+                flush=True,
+            )
+            return []
+
+        home = dynamics.get("home_deltas") or {}
+        away = dynamics.get("away_deltas") or {}
+        required = ("shots", "shots_on", "dangerous", "xg", "corners", "fouls", "yellow", "red")
+        if any(key not in home or key not in away for key in required):
+            print(f"LIVE HOLD | fixture={fixture_id} | reason=missing rolling deltas", flush=True)
+            return []
+
+        def _v(side, key):
+            try:
+                return max(0.0, float(side.get(key) or 0.0))
+            except (TypeError, ValueError):
+                return 0.0
+
+        h = {key: _v(home, key) for key in required}
+        a = {key: _v(away, key) for key in required}
+        combined = {key: h[key] + a[key] for key in required}
+
+        def _pressure(values):
+            # Pressure is built only from events accumulated in this ten-minute window.
             return (
-                "⚽ UNDER 0.5 FIRST HALF GOALS (NO MORE GOALS BEFORE HT)",
-                fh_under_probability,
-                minute,
-                fh_under_probability
+                values["shots"] * 5.0
+                + values["shots_on"] * 10.0
+                + values["dangerous"] * 1.0
+                + values["corners"] * 8.0
+                + values["xg"] * 20.0
             )
 
-        # =========================================================
-        # FIRST HALF OVER 1.5 CORNERS
-        # =========================================================
-        if goal_diff <= 2 and 29 <= minute <= 38:
-            fh_corner_probability = 60
-            fh_corner_probability += max(0, best_pressure - 65) * 0.8
-            fh_corner_probability += min(10, total_shots * 0.5)
-            fh_corner_probability += min(8, total_corners * 1.2)
-            fh_corner_probability = round(min(95, fh_corner_probability), 1)
+        home_pressure = _pressure(h)
+        away_pressure = _pressure(a)
+        total_pressure = home_pressure + away_pressure
+        pressure_gap = abs(home_pressure - away_pressure)
+        best_pressure = max(home_pressure, away_pressure)
+        recent_attack = float(dynamics.get("attack_index") or 0.0)
+        score_changed = dynamics.get("score_changed_in_window") is True
+        red_in_window = combined["red"] > 0
+
+        # No market can use a just-scored goal as proof of a new attack.
+        # When a goal occurred in this window, goal markets require activity
+        # after the goal, represented by at least two fresh shots or one SOT
+        # plus a further dangerous-attack increase.
+        post_goal_activity = (
+            combined["shots"] >= 2
+            or (combined["shots_on"] >= 1 and combined["dangerous"] >= 3)
+        )
+        goal_activity_ok = not score_changed or post_goal_activity
+
+        signals = []
+
+        def _add(market, probability):
+            probability = round(max(0.0, min(90.0, float(probability))), 1)
+            if probability >= 82.0:
+                signals.append((market, probability, minute, probability))
+
+        # 1) NEXT GOAL HOME / AWAY — directional pressure, not match-wide totals.
+        if 41 <= minute <= 82 and goal_activity_ok:
+            if (
+                h["corners"] >= 2
+                and h["shots"] >= 4
+                and h["dangerous"] >= 6
+                and h["shots_on"] >= 1
+                and home_pressure >= 42
+                and home_pressure >= away_pressure + 10
+                and (h["xg"] >= 0.10 or h["shots_on"] >= 2)
+                and not (goal_diff >= 3 and home_pressure < 60)
+            ):
+                p = 76 + min(7, home_pressure * 0.08) + min(5, h["shots_on"] * 1.5)
+                _add("🎯 NEXT GOAL HOME", p)
 
             if (
-                best_pressure >= 70
-                and total_shots >= 7
-                and total_corners >= 3
-                and fh_corner_probability >= 64
+                a["corners"] >= 2
+                and a["shots"] >= 4
+                and a["dangerous"] >= 6
+                and a["shots_on"] >= 1
+                and away_pressure >= 42
+                and away_pressure >= home_pressure + 10
+                and (a["xg"] >= 0.10 or a["shots_on"] >= 2)
+                and not (goal_diff >= 3 and away_pressure < 60)
+            ):
+                p = 76 + min(7, away_pressure * 0.08) + min(5, a["shots_on"] * 1.5)
+                _add("🎯 NEXT GOAL AWAY", p)
+
+        # 2) OVER 0.5 FIRST-HALF GOALS — recent combined attacking wave.
+        if 20 <= minute <= 40 and goal_activity_ok and not red_in_window:
+            if (
+                combined["shots"] >= 6
+                and combined["shots_on"] >= 2
+                and combined["dangerous"] >= 12
+                and combined["corners"] >= 1
+                and combined["xg"] >= 0.20
+                and total_pressure >= 48
+                and best_pressure >= 28
+            ):
+                p = 77 + min(6, total_pressure * 0.045) + min(5, combined["shots_on"] * 1.1)
+                _add("⚽ OVER 0.5 FIRST HALF GOALS (GOAL BEFORE HALF-TIME)", p)
+
+        # 3) UNDER 0.5 FIRST-HALF GOALS — both teams quiet in the same window.
+        if 29 <= minute <= 36 and not red_in_window:
+            if (
+                combined["shots"] <= 1
+                and combined["shots_on"] == 0
+                and combined["dangerous"] <= 5
+                and combined["xg"] <= 0.05
+                and combined["corners"] <= 1
+                and not score_changed
+                and dynamics.get("cooling") is True
+            ):
+                _add("⚽ UNDER 0.5 FIRST HALF GOALS (NO MORE GOALS BEFORE HT)", 84)
+
+        # 4) FIRST HALF OVER 1.5 CORNERS — corners must be recent, not cumulative.
+        if 29 <= minute <= 38 and goal_diff <= 2:
+            if (
+                combined["corners"] >= 2
+                and combined["shots"] >= 4
+                and combined["dangerous"] >= 8
+                and total_pressure >= 34
             ):
                 if betano_live_market_available(fixture_id, "FH_CORNERS") is True:
-                    return (
-                        "🚩 FIRST HALF OVER 1.5 CORNERS",
-                        fh_corner_probability,
-                        minute,
-                        fh_corner_probability
-                    )
-                print(
-                    f" LIVE MARKET HOLD | fixture={fixture_id} | market=FIRST_HALF_CORNERS | "
-                    "reason=Betano market not confirmed",
-                    flush=True,
-                )
+                    p = 77 + min(8, combined["corners"] * 1.5) + min(4, total_pressure * 0.035)
+                    _add("🚩 FIRST HALF OVER 1.5 CORNERS", p)
 
-        # =========================================================
-        # OVER 1.5 NEXT CARDS
-        # =========================================================
-        card_probability = calculate_card_pressure(
-            minute,
-            home_fouls,
-            away_fouls,
-            home_yellow,
-            away_yellow,
-            home_red,
-            away_red,
-            home_pressure,
-            away_pressure
-        )
+        # 5) OVER 1.5 NEXT CARDS — recent fouls and bookings only.
+        recent_cards = combined["yellow"] + combined["red"]
+        if 70 <= minute <= 82 and goal_diff <= 2:
+            if (
+                combined["fouls"] >= 8
+                and recent_cards >= 2
+                and (combined["yellow"] >= 2 or (combined["yellow"] >= 1 and combined["fouls"] >= 12))
+            ):
+                p = 76 + min(8, combined["fouls"] * 0.45) + min(5, recent_cards * 2.0)
+                if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
+                    _add("🟨 OVER 1.5 NEXT CARDS", p)
 
-        if goal_diff <= 1:
-            card_probability += 2
-        if home == away:
-            card_probability += 1
-        if minute >= 70:
-            card_probability += 4
-        if total_fouls >= 30:
-            card_probability += 5
-        if total_cards >= 4:
-            card_probability += 6
+        # 6) OVER 1.5 REMAINING GOALS — very strong recent attacking activity.
+        if 25 <= minute <= 65 and goal_activity_ok and not red_in_window:
+            if (
+                combined["shots"] >= 10
+                and combined["shots_on"] >= 5
+                and combined["dangerous"] >= 24
+                and combined["xg"] >= 0.45
+                and combined["corners"] >= 3
+                and total_pressure >= 75
+                and best_pressure >= 38
+                and not (goal_diff >= 3 and total_pressure < 90)
+            ):
+                p = 77 + min(8, total_pressure * 0.035) + min(5, combined["shots_on"] * 0.8)
+                _add("🚀 OVER 1.5 REMAINING GOALS", p)
 
-        card_probability = min(95, card_probability)
+        # 7) OVER 1.5 NEXT CORNERS — recent corner pressure in the last ten minutes.
+        if 70 <= minute <= 82 and goal_diff <= 2:
+            if (
+                combined["corners"] >= 2
+                and combined["shots"] >= 5
+                and combined["dangerous"] >= 12
+                and total_pressure >= 42
+            ):
+                if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
+                    p = 77 + min(8, combined["corners"] * 1.4) + min(5, total_pressure * 0.04)
+                    _add("🚩 OVER 1.5 NEXT CORNERS", p)
 
-        print("CARD CHECK:", minute, card_probability, total_cards, total_fouls)
+        # 8) UNDER 0.5 REMAINING GOALS — a ten-minute cooling period.
+        if 75 <= minute <= 88:
+            if (
+                combined["shots"] <= 1
+                and combined["shots_on"] == 0
+                and combined["dangerous"] <= 6
+                and combined["xg"] <= 0.05
+                and combined["corners"] <= 1
+                and not score_changed
+                and dynamics.get("cooling") is True
+            ):
+                _add("⚽ UNDER 0.5 GOALS (NO MORE GOALS)", 84)
 
-        if (
-            70 <= minute <= 80
-            and card_probability >= 84
-            and total_cards >= 5
-            and total_fouls >= 25
-            and goal_diff <= 2
-        ):
-            if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
-                return (
-                    "🟨 OVER 1.5 NEXT CARDS",
-                    card_probability,
-                    minute,
-                    card_probability
-                )
-            print(
-                f"LIVE MARKET HOLD | fixture={fixture_id} | market=NEXT_CARDS | "
-                "reason=Betano market not confirmed",
-                flush=True,
-            )
-
-        # =========================================================
-        # OVER 0.5 FIRST-HALF GOALS — CONVERTED FROM FAST NEXT GOAL
-        # 20-40 minute window; predicts one additional goal before half-time,
-        # regardless of the current score.
-        # =========================================================
-        fh_total_xg = home_xg + away_xg
-        fh_goal_probability = 60.0
-        fh_goal_probability += max(0.0, best_pressure - 60.0) * 0.35
-        fh_goal_probability += min(14.0, total_shots_on * 2.0)
-        fh_goal_probability += min(10.0, fh_total_xg * 6.0)
-        fh_goal_probability += min(6.0, total_corners * 1.0)
-        fh_goal_probability = round(min(88.0, fh_goal_probability), 1)
-        fh_deltas = live_dynamics.get("deltas") or {}
-        fh_recent_activity = (
-            live_dynamics.get("ready") is True
-            and float(live_dynamics.get("window_minutes") or 0.0) >= 2.0
-            and float(live_dynamics.get("attack_index") or 0.0) >= 14.0
-            and (
-                float(fh_deltas.get("shots") or 0.0) >= 1.0
-                or float(fh_deltas.get("shots_on") or 0.0) >= 1.0
-                or float(fh_deltas.get("dangerous") or 0.0) >= 8.0
-                or float(fh_deltas.get("xg") or 0.0) >= 0.05
-            )
-        )
-        fh_stats_complete = all(
-            any(
-                str(item.get("type") or "").strip().lower() == wanted
-                and item.get("value") not in (None, "")
-                for item in (side.get("statistics") or [])
-                if isinstance(item, dict)
-            )
-            for side in (home_stats, away_stats)
-            for wanted in ("total shots", "shots on goal")
-        )
-        if (
-            20 <= minute <= 40
-            and home_red == 0 and away_red == 0
-            and best_pressure >= 72 and total_shots >= 7
-            and total_shots_on >= 4 and fh_total_xg >= 0.80
-            and total_corners >= 2 and fh_goal_probability >= 75
-            and fh_recent_activity and fh_stats_complete
-        ):
-            print(
-                f"LIVE FIRST-HALF OVER 0.5 QUALIFIED | fixture={fixture_id} | "
-                f"minute={minute} | score={home}-{away} | "
-                f"probability={fh_goal_probability:.1f} | "
-                f"pressure={best_pressure:.1f} | shots={total_shots} | "
-                f"shots_on={total_shots_on} | xg={fh_total_xg:.2f}",
-                flush=True,
-            )
-            return (
-                "⚽ OVER 0.5 FIRST HALF GOALS (GOAL BEFORE HALF-TIME)",
-                fh_goal_probability, minute, fh_goal_probability
-            )
-
-        # =========================================================
-        # NORMAL NEXT GOAL - 41 TO 78
-        # Probability is driven by the recent rolling attack window,
-        # not inflated by cumulative match totals.
-        # =========================================================
-        if 41 <= minute <= 78:
-            ng_deltas = live_dynamics.get("deltas") or {}
-            ng_window = float(live_dynamics.get("window_minutes") or 0.0)
-            ng_attack_index = float(live_dynamics.get("attack_index") or 0.0)
-            ng_recent_ready = (
-                live_dynamics.get("ready") is True
-                and ng_window >= 1.8
-            )
-            normal_goal_probability = round(
-                min(90.0, 55.0 + ng_attack_index * 0.45), 1
-            )
-            print(
-                "NORMAL NEXT GOAL:",
-                normal_goal_probability,
-                "recent_attack=", ng_attack_index,
-                "recent_ready=", ng_recent_ready,
-                "recent_deltas=", ng_deltas,
-                flush=True,
-            )
-
-            ng_home_direction = (
-                home_pressure >= away_pressure + 10
-                and home_shots_on >= away_shots_on
-            )
-            ng_away_direction = (
-                away_pressure >= home_pressure + 10
-                and away_shots_on >= home_shots_on
-            )
-            # Outcome review 21.11.2026: NEXT GOAL HOME was the weakest
-            # high-volume LIVE market, especially minutes 71-80. Require
-            # stronger recent attack and a clear directional advantage.
-            ng_common_gate = (
-                ng_recent_ready
-                and ng_attack_index >= 42.0
-                and best_pressure >= 55
-                and total_shots_on >= 10
-                and total_shots >= 18
-                and normal_goal_probability >= 82
-                and not (goal_diff >= 2 and minute >= 70)
-            )
-            ng_home_gate = (
-                ng_common_gate
-                and ng_home_direction
-                and home_pressure >= 61
-                and home_pressure - away_pressure >= 15
-                and home_shots_on >= away_shots_on + 1
-            )
-            # NEXT GOAL AWAY was also identified by the user as a losing market.
-            # Tighten its direction gate and require the away side to lead in SOT.
-            ng_away_gate = (
-                ng_common_gate
-                and ng_attack_index >= 48.0
-                and ng_away_direction
-                and away_pressure >= 64
-                and away_pressure - home_pressure >= 18
-                and away_shots_on >= home_shots_on + 1
-            )
-
-            if ng_home_gate:
-                return (
-                    "🎯 NEXT GOAL HOME",
-                    normal_goal_probability,
-                    minute,
-                    normal_goal_probability
-                )
-
-            if ng_away_gate:
-                return (
-                    "🎯 NEXT GOAL AWAY",
-                    normal_goal_probability,
-                    minute,
-                    normal_goal_probability
-                )
-
-        # =========================================================
-        # OVER 1.5 REMAINING GOALS
-        # =========================================================
-        remaining_probability = 45
-        remaining_probability += max(0, best_pressure - 55) * 0.55
-        remaining_probability += min(15, total_shots_on * 1.4)
-        remaining_probability += min(8, total_corners * 0.7)
-        remaining_probability += min(10, (home_xg + away_xg) * 2.2)
-        if total >= 2:
-            remaining_probability += 4
-        remaining_probability = round(min(95, remaining_probability), 1)
-
-        print("OVER15 REMAINING CHECK:", minute, remaining_probability)
-
-        if (
-            25 <= minute <= 60
-            and best_pressure >= 74
-            and total_shots_on >= 7
-            and total_shots >= 14
-            and (home_xg + away_xg) >= 1.6
-            and remaining_probability >= 65
-            and total <= 1
-            and home_red == 0 and away_red == 0
-        ):
-            return (
-                "🚀 OVER 1.5 REMAINING GOALS",
-                remaining_probability,
-                minute,
-                remaining_probability
-            )
-
-        # =========================================================
-        # OVER 1.5 NEXT CORNERS
-        # =========================================================
-        corner_deltas = live_dynamics.get("deltas") or {}
-        recent_corner_delta = float(corner_deltas.get("corners") or 0.0)
-        corner_window = float(live_dynamics.get("window_minutes") or 0.0)
-        corner_pressure = float(live_dynamics.get("corner_pressure") or 0.0)
-        # Reduce the inflated cumulative-only score: require recent corner
-        # momentum as well as sustained match pressure and shot volume.
-        corner_probability = 68
-        corner_probability += max(0, best_pressure - 65) * 0.45
-        corner_probability += min(10, total_corners * 0.8)
-        corner_probability += min(8, total_shots * 0.30)
-        corner_probability += min(8, recent_corner_delta * 5.0)
-        corner_probability += min(6, corner_pressure * 0.08)
-        corner_probability = round(min(95, corner_probability), 1)
+        # 9) LATE GOAL — keep the market, but require a new ten-minute attack wave.
+        if 75 <= minute <= 88 and goal_activity_ok and not red_in_window and goal_diff <= 1:
+            if (
+                combined["shots"] >= 5
+                and combined["shots_on"] >= 2
+                and combined["dangerous"] >= 14
+                and combined["xg"] >= 0.25
+                and combined["corners"] >= 1
+                and total_pressure >= 48
+            ):
+                p = 78 + min(7, total_pressure * 0.04) + min(5, combined["shots_on"] * 0.9)
+                _add("🔥 LATE GOAL", p)
 
         print(
-            "CORNER CHECK:", minute, corner_probability, total_corners,
-            total_shots, "recent_corners=", recent_corner_delta,
-            "corner_pressure=", corner_pressure,
-            "window=", corner_window
-        )
-
-        if (
-            goal_diff <= 2
-            and 72 <= minute <= 78
-            and total_corners >= 10
-            and total_shots >= 28
-            and best_pressure >= 86
-            and live_dynamics.get("ready") is True
-            and corner_window >= 2.0
-            and recent_corner_delta >= 2.0
-            and corner_pressure >= 35.0
-            and corner_probability >= 86
-        ):
-            if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
-                return (
-                    "🚩 OVER 1.5 NEXT CORNERS",
-                    corner_probability,
-                    minute,
-                    corner_probability
-                )
-            print(
-                f"LIVE MARKET HOLD | fixture={fixture_id} | market=NEXT_CORNERS | "
-                "reason=Betano market not confirmed",
-                flush=True,
-            )
-
-        # =========================================================
-        # UNDER 0.5 REMAINING GOALS — MAIN-V4 DYNAMIC QUALITY GATE
-        # =========================================================
-        # Require complete core shot stats and a real cooling trend from
-        # rolling snapshots. No bookmaker odds or Betano lookup is used.
-        required_goal_stats = ("total shots", "shots on goal")
-
-        def _has_live_stat(team_stats, wanted):
-            wanted = {name.strip().lower() for name in wanted}
-            for item in (team_stats or {}).get("statistics", []) or []:
-                stat_name = str(item.get("type") or "").strip().lower()
-                if stat_name in wanted and item.get("value") not in (None, ""):
-                    return True
-            return False
-
-        stats_complete = all(
-            all(_has_live_stat(team_stats, (key,)) for key in required_goal_stats)
-            for team_stats in (home_stats, away_stats)
-        )
-        dynamics_deltas = live_dynamics.get("deltas") or {}
-        # Match the V4 probability ceiling and shared quality checks.
-        under_probability = round(min(
-            90.0, max(0.0, float(live_dynamics.get("no_more_goals") or 0.0))
-        ), 1)
-        under_dangerous = (
-            (extract(home_stats, "Dangerous Attacks") or 0)
-            + (extract(away_stats, "Dangerous Attacks") or 0)
-        )
-        under_confidence = (
-            58.0
-            + min(12.0, total_shots_on * 1.4)
-            + min(8.0, total_shots * 0.35)
-            + min(8.0, (home_xg + away_xg) * 3.0)
-            + min(6.0, under_dangerous * 0.06)
-            + (1.0 if 30 <= minute <= 82 else 0.0)
-        )
-        under_confidence = round(max(55.0, min(88.0, under_confidence)), 1)
-        under_risk = 18
-        if under_probability < 78:
-            under_risk += 7
-        if under_confidence < 82:
-            under_risk += 7
-        if total_shots_on < 2:
-            under_risk += 7
-        if total_shots < 7:
-            under_risk += 5
-        if minute < 25 or minute > 82:
-            under_risk += 8
-        under_risk = min(100, under_risk)
-
-        under_gate_failed = (
-            not stats_complete
-            or under_probability < 81
-            or under_confidence < 71
-            or under_risk > 35
-            or total_shots > 13
-            or total_shots_on > 4
-            or total_corners > 7
-            or (home_xg + away_xg) > 1.4
-            or not live_dynamics.get("ready")
-            or float(live_dynamics.get("window_minutes") or 0.0) < 5.0
-            or not live_dynamics.get("cooling")
-            or float(live_dynamics.get("attack_index", 100) or 0.0) > 7.5
-            or float(dynamics_deltas.get("shots", 99) if dynamics_deltas.get("shots") is not None else 99) > 1.0
-            or float(dynamics_deltas.get("shots_on", 99) if dynamics_deltas.get("shots_on") is not None else 99) > 0.0
-            or float(dynamics_deltas.get("dangerous", 99) if dynamics_deltas.get("dangerous") is not None else 99) >= 4.0
-            or float(dynamics_deltas.get("xg", 99) if dynamics_deltas.get("xg") is not None else 99) >= 0.03
-            or minute < 75
-            or minute > 88
-        )
-
-        print(
-            f"LIVE UNDER 0.5 DYNAMICS | fixture={fixture_id} | "
-            f"minute={minute} | ready={live_dynamics.get('ready')} | "
-            f"window={live_dynamics.get('window_minutes')} | "
-            f"no_more={under_probability:.1f} | "
-            f"confidence={under_confidence:.1f} | risk={under_risk} | "
-            f"score_changed={live_dynamics.get('score_changed_in_window')} | "
-            f"cooling={live_dynamics.get('cooling')} | "
-            f"attack_index={live_dynamics.get('attack_index')} | "
-            f"deltas={dynamics_deltas} | stats_complete={stats_complete} | "
-            f"gate_failed={under_gate_failed}",
+            f"LIVE 10M | {home_team} vs {away_team} | minute={minute} | "
+            f"window={window_minutes:.1f}m | H={h} | A={a} | "
+            f"pressure={home_pressure:.1f}:{away_pressure:.1f} | "
+            f"score_changed={score_changed} | signals={len(signals)}",
             flush=True,
         )
-
-        if not under_gate_failed:
-            print(
-                f"LIVE UNDER 0.5 QUALIFIED | fixture={fixture_id} | "
-                f"minute={minute} | score={home}-{away} | "
-                f"probability={under_probability:.1f} | "
-                f"confidence={under_confidence:.1f} | risk={under_risk} | "
-                f"window={live_dynamics.get('window_minutes')}m | "
-                f"attack_index={live_dynamics.get('attack_index')}",
-                flush=True,
-            )
-            return (
-                "⚽ UNDER 0.5 GOALS (NO MORE GOALS)",
-                under_confidence,
-                minute,
-                under_probability
-            )
-
-        # =========================================================
-        # LATE GOAL
-        # =========================================================
-        if 75 <= minute <= 88:
-            late_goal_probability = 66
-            late_goal_probability += max(0, best_pressure - 60) * 0.65
-            late_goal_probability += min(15, total_shots_on * 1.3)
-            late_goal_probability += min(8, total_corners * 0.6)
-            late_goal_probability += min(10, (home_xg + away_xg) * 2)
-
-            if goal_diff <= 1:
-                late_goal_probability += 5
-
-            late_goal_probability = round(min(95, late_goal_probability), 1)
-
-            print("LATE GOAL CHECK:", minute, late_goal_probability)
-
-            if (
-                best_pressure >= 78
-                and total_shots_on >= 15
-                and total_shots >= 26
-                and total_corners >= 7
-                and (home_xg + away_xg) >= 2.3
-                and late_goal_probability >= 80
-                and goal_diff <= 1
-                and home_red == 0 and away_red == 0
-            ):
-                return (
-                    "🔥 LATE GOAL",
-                    late_goal_probability,
-                    minute,
-                    late_goal_probability
-                )
-
-        return None
+        return signals
 
     except Exception as e:
-        print("LIVE ANALYSIS ERROR:", repr(e))
-        return None
+        print("LIVE ANALYSIS ERROR:", repr(e), flush=True)
+        return []
 
-
-# =========================================================    
-# REST & FATIGUE ENGINE                                        
-# =========================================================    
 
 def calculate_rest_fatigue(                                    
     games                                                       
