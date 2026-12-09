@@ -1547,7 +1547,7 @@ def analyze_live_match(fixture):
                 _add("🚀 OVER 1.5 REMAINING GOALS", p)
 
         # 8) OVER 1.5 NEXT CORNERS — recent corner pressure in the last ten minutes.
-        if 70 <= minute <= 82 and goal_diff <= 2:
+        if 72 <= minute <= 78 and goal_diff <= 2:
             if (
                 combined["corners"] >= 2
                 and combined["shots"] >= 5
