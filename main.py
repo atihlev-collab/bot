@@ -1454,7 +1454,7 @@ def analyze_live_match(fixture):
                 signals.append((market, probability, minute, probability))
 
         # 1) NEXT GOAL HOME / AWAY — directional pressure, not match-wide totals.
-        if 41 <= minute <= 82 and goal_activity_ok:
+        if 25 <= minute <= 78 and goal_activity_ok:
             if (
                 h["corners"] >= 2
                 and h["shots"] >= 4
@@ -1520,26 +1520,8 @@ def analyze_live_match(fixture):
                     p = 77 + min(8, combined["corners"] * 1.5) + min(4, total_pressure * 0.035)
                     _add("🚩 FIRST HALF OVER 1.5 CORNERS", p)
 
-        # 5) NEXT CARD — recent fouls/bookings only.
-        recent_cards = combined["yellow"] + combined["red"]
-        if 60 <= minute <= 88:
-            if (
-                combined["fouls"] >= 5
-                and recent_cards >= 1
-                and (combined["yellow"] >= 1 or combined["red"] >= 1)
-            ):
-                if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
-                    current_cards = (
-                        extract(home_stats, "Yellow Cards")
-                        + extract(away_stats, "Yellow Cards")
-                        + extract(home_stats, "Red Cards")
-                        + extract(away_stats, "Red Cards")
-                    )
-                    p = 78 + min(6, combined["fouls"] * 0.45) + min(4, recent_cards * 2.0)
-                    _add(f"🟨 OVER {current_cards + 0.5:.1f} CARDS (NEXT CARD)", p)
-
-        # 6) OVER 1.5 NEXT CARDS — recent fouls and bookings only.
-        if 70 <= minute <= 82 and goal_diff <= 2:
+        # 5) OVER 1.5 NEXT CARDS — recent fouls and bookings only.
+        if 70 <= minute <= 78 and goal_diff <= 2:
             if (
                 combined["fouls"] >= 8
                 and recent_cards >= 2
@@ -1550,7 +1532,7 @@ def analyze_live_match(fixture):
                     _add("🟨 OVER 1.5 NEXT CARDS", p)
 
         # 7) OVER 1.5 REMAINING GOALS — very strong recent attacking activity.
-        if 25 <= minute <= 65 and goal_activity_ok and not red_in_window:
+        if 25 <= minute <= 60 and goal_activity_ok and not red_in_window:
             if (
                 combined["shots"] >= 10
                 and combined["shots_on"] >= 5
@@ -1564,23 +1546,7 @@ def analyze_live_match(fixture):
                 p = 77 + min(8, total_pressure * 0.035) + min(5, combined["shots_on"] * 0.8)
                 _add("🚀 OVER 1.5 REMAINING GOALS", p)
 
-        # 8) NEXT CORNER — a fresh corner/shot wave in this ten-minute window.
-        if 55 <= minute <= 88 and goal_diff <= 2:
-            if (
-                combined["corners"] >= 1
-                and combined["shots"] >= 3
-                and combined["dangerous"] >= 8
-                and total_pressure >= 30
-            ):
-                if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
-                    current_corners = (
-                        extract(home_stats, "Corner Kicks")
-                        + extract(away_stats, "Corner Kicks")
-                    )
-                    p = 78 + min(6, total_pressure * 0.05) + min(4, combined["corners"] * 1.5)
-                    _add(f"🚩 OVER {current_corners + 0.5:.1f} CORNERS (NEXT CORNER)", p)
-
-        # 9) OVER 1.5 NEXT CORNERS — recent corner pressure in the last ten minutes.
+        # 8) OVER 1.5 NEXT CORNERS — recent corner pressure in the last ten minutes.
         if 70 <= minute <= 82 and goal_diff <= 2:
             if (
                 combined["corners"] >= 2
@@ -1593,7 +1559,7 @@ def analyze_live_match(fixture):
                     _add("🚩 OVER 1.5 NEXT CORNERS", p)
 
         # 10) UNDER 0.5 REMAINING GOALS — a ten-minute cooling period.
-        if 75 <= minute <= 88:
+        if 70 <= minute <= 80:
             if (
                 combined["shots"] <= 1
                 and combined["shots_on"] == 0
@@ -1606,7 +1572,7 @@ def analyze_live_match(fixture):
                 _add("⚽ UNDER 0.5 GOALS (NO MORE GOALS)", 84)
 
         # 11) LATE GOAL — keep the market, but require a new ten-minute attack wave.
-        if 75 <= minute <= 88 and goal_activity_ok and not red_in_window and goal_diff <= 1:
+        if 75 <= minute <= 85 and goal_activity_ok and not red_in_window and goal_diff <= 1:
             if (
                 combined["shots"] >= 5
                 and combined["shots_on"] >= 2
