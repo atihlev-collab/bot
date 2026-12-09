@@ -1,7 +1,7 @@
 """Rolling live-match dynamics ported from main-v4.
 
-Snapshots are persisted locally. The evaluator abstains until it has a
-reliable baseline at least two minutes old and no more than six minutes old.
+Snapshots are persisted locally. The evaluator uses a baseline nearest to ten minutes before the current scan.
+No cumulative-from-kickoff statistic is used to qualify a LIVE signal.
 """
 import math
 import os
@@ -11,8 +11,8 @@ from contextlib import contextmanager
 
 DB_PATH = os.getenv("BOT_MATCH_DYNAMICS_DB", "bot_match_dynamics.db")
 SNAPSHOT_INTERVAL_SECONDS = 60
-DYNAMICS_WINDOW_SECONDS = 600
-MIN_DYNAMICS_AGE_SECONDS = 120
+DYNAMICS_WINDOW_SECONDS = 660
+MIN_DYNAMICS_AGE_SECONDS = 540
 
 
 def _num(value):
@@ -207,11 +207,12 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
                        home_yellow,away_yellow,home_red,away_red
                 FROM live_match_snapshots
                 WHERE fixture_id=? AND captured_at<=? AND captured_at>=?
-                ORDER BY captured_at ASC LIMIT 1
+                ORDER BY ABS(captured_at - ?) ASC LIMIT 1
             """, (
                 int(fixture_id),
                 now - MIN_DYNAMICS_AGE_SECONDS,
                 now - DYNAMICS_WINDOW_SECONDS,
+                now - 600.0,
             )).fetchone()
     except (sqlite3.Error, TypeError, ValueError):
         return result
