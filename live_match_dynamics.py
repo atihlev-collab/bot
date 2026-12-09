@@ -263,12 +263,14 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
             "red": _num((stats.get("away") or {}).get("red cards")),
         },
     }
+    home_baseline_indices = (11, 13, 15, 17, 19, 21, 23, 25)
+    away_baseline_indices = (12, 14, 16, 18, 20, 22, 24, 26)
     home_deltas = {
-        key: max(0.0, team_current["home"][key] - _num(baseline[11 + i]))
+        key: max(0.0, team_current["home"][key] - _num(baseline[home_baseline_indices[i]]))
         for i, key in enumerate(team_keys)
     }
     away_deltas = {
-        key: max(0.0, team_current["away"][key] - _num(baseline[19 + i]))
+        key: max(0.0, team_current["away"][key] - _num(baseline[away_baseline_indices[i]]))
         for i, key in enumerate(team_keys)
     }
     result["home_deltas"] = {key: round(value, 2) for key, value in home_deltas.items()}
