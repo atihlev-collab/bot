@@ -1154,56 +1154,47 @@ def get_live_market_catalog(fixture_id):
 
 
 def _catalog_has_market(catalog, market_type):
-    for bet in catalog:
-        name = bet.get("name", "")
-        values = bet.get("values", [])
-        joined = " ".join([name] + values)
-
-        if market_type == "FH_CORNERS":
-            if "corner" in joined and ("first half" in joined or "1st half" in joined):
+    """Check only whether Betano lists the requested market category."""
+    market_type = str(market_type or "").upper()
+    for bet in catalog or []:
+        name = _norm_market_text(bet.get("name", ""))
+        joined = " ".join([name] + [
+            _norm_market_text(value) for value in (bet.get("values") or [])
+        ])
+        if market_type in ("FH_CORNERS", "NEXT_CORNERS"):
+            if "corner" in joined and not any(token in name for token in (
+                "handicap", "asian", "race to", "team total", "home team",
+                "away team", "first corner", "last corner", "most corners",
+                "corner winner",
+            )):
                 return True
-
-        elif market_type == "NEXT_CORNERS":
-            if "corner" in joined:
-                # Accept explicit next/remaining markets or a live corner O/U
-                # containing an Over 1.5 line.
-                if "next" in joined or "remaining" in joined or "over 1.5" in joined:
-                    return True
-
         elif market_type == "NEXT_CARDS":
-            if "card" in joined:
-                if "next" in joined or "remaining" in joined or "over 1.5" in joined:
-                    return True
-
+            if any(token in joined for token in ("card", "booking")) and not any(
+                token in name for token in (
+                    "handicap", "asian", "team total", "player", "most cards",
+                )
+            ):
+                return True
     return False
 
 
 def betano_live_market_available(fixture_id, market_type):
-    """Conservative availability gate for corner/card Telegram signals.
+    """Fail-closed, category-wide Betano check for corner/card LIVE signals.
 
-    Requires BOTH:
-      1) Betano to list that market family for the fixture pre-match; and
-      2) API-Football live odds to show a compatible in-play market now.
-
-    API-Football's /odds/live feed is not documented as bookmaker-specific,
-    so this deliberately uses both checks instead of pretending it can prove
-    a Betano live price when the feed does not expose one.
+    No exact line, selection, or price is required. A missing or failed
+    catalogue check returns False and blocks only this category signal.
     """
+    if market_type not in ("FH_CORNERS", "NEXT_CORNERS", "NEXT_CARDS"):
+        return False
     betano_catalog = get_betano_market_catalog(fixture_id)
-    live_catalog = get_live_market_catalog(fixture_id)
-
-    betano_ok = _catalog_has_market(betano_catalog, market_type)
-    live_ok = _catalog_has_market(live_catalog, market_type)
-
+    available = bool(betano_catalog) and _catalog_has_market(betano_catalog, market_type)
     print(
-        "BETANO LIVE MARKET CHECK:",
+        "BETANO CATEGORY CHECK:",
         fixture_id,
         market_type,
-        "BETANO=", betano_ok,
-        "LIVE=", live_ok
+        "AVAILABLE=", available,
     )
-
-    return betano_ok and live_ok
+    return available
 
 # =========================================================
 # CARD PRESSURE
