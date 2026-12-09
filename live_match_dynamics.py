@@ -11,8 +11,8 @@ from contextlib import contextmanager
 
 DB_PATH = os.getenv("BOT_MATCH_DYNAMICS_DB", "bot_match_dynamics.db")
 SNAPSHOT_INTERVAL_SECONDS = 60
-DYNAMICS_WINDOW_SECONDS = 660
-MIN_DYNAMICS_AGE_SECONDS = 540
+DYNAMICS_WINDOW_SECONDS = 630
+MIN_DYNAMICS_AGE_SECONDS = 570
 
 
 def _num(value):
