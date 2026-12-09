@@ -9620,8 +9620,8 @@ N/A (LIVE odds not used)
 
 💎 Confidence: {confidence}%
 
-🎯 Goal Probability:
-{probability}%
+🎯 Signal Score:
+{probability}/90
 
 ⭐ Quality score: {quality_score:.1f}
 
