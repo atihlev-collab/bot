@@ -1486,7 +1486,7 @@ def analyze_live_match(fixture):
             quality_score = round(max(0.0, min(90.0, float(quality_score))), 1)
             # Shared LIVE quality floor across every market.
             # Keep market-specific rules unchanged.
-            if quality_score >= 88.0:
+            if quality_score >= 87.0:
                 signals.append((market, quality_score, minute, quality_score))
 
         # 1) NEXT GOAL HOME / AWAY — require sustained directional pressure
