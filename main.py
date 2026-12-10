@@ -1484,9 +1484,9 @@ def analyze_live_match(fixture):
         def _add(market, quality_score):
             # This is a rule-based quality score, not a statistically calibrated probability.
             quality_score = round(max(0.0, min(90.0, float(quality_score))), 1)
-            # Higher shared floor tightens every LIVE market without
-            # removing any market or changing its individual evidence rules.
-            if quality_score >= 86.0:
+            # Stronger shared floor to reduce weak/excess LIVE signals
+            # across every market without changing market-specific rules.
+            if quality_score >= 89.0:
                 signals.append((market, quality_score, minute, quality_score))
 
         # 1) NEXT GOAL HOME / AWAY — require sustained directional pressure
