@@ -1484,7 +1484,7 @@ def analyze_live_match(fixture):
         def _add(market, quality_score):
             # This is a rule-based quality score, not a statistically calibrated probability.
             quality_score = round(max(0.0, min(90.0, float(quality_score))), 1)
-            if quality_score >= 82.0:
+            if quality_score >= 83.0:
                 signals.append((market, quality_score, minute, quality_score))
 
         # 1) NEXT GOAL HOME / AWAY — require sustained directional pressure
@@ -1669,7 +1669,7 @@ def analyze_live_match(fixture):
                 _add("🔥 LATE GOAL", p)
 
         print(
-            f"LIVE 10M | {home_team} vs {away_team} | minute={minute} | "
+            f"LIVE 15M | {home_team} vs {away_team} | minute={minute} | "
             f"window={window_minutes:.1f}m | H={h} | A={a} | "
             f"pressure={home_pressure:.1f}:{away_pressure:.1f} | "
             f"score_changed={score_changed} | signals={len(signals)}",
@@ -9622,9 +9622,9 @@ def live_loop():
             # The analyzer has already applied the market-specific fifteen-minute
             # gates. This is a final common quality floor, not a daily quota.
             if (
-                quality_score < 81.0
-                or probability < 81.0
-                or confidence < 81.0
+                quality_score < 82.0
+                or probability < 82.0
+                or confidence < 82.0
             ):
                 print(
                     "LIVE QUALITY REJECT:",
