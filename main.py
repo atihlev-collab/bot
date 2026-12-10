@@ -1319,9 +1319,9 @@ def calculate_card_pressure(
 
 def analyze_live_match(fixture):
     """
-    LIVE-only signal engine. Every market is qualified exclusively from
-    team-level deltas measured over the rolling ten-minute window.
-    Cumulative match totals are deliberately not used as signal evidence.
+    LIVE-only signal engine. Every market is qualified from team-level
+    deltas over a rolling fifteen-minute window, with a separate last-five-
+    minute activity confirmation. Cumulative totals are not signal evidence.
     """
     try:
         fixture_id = int(fixture["fixture"]["id"])
@@ -1410,14 +1410,19 @@ def analyze_live_match(fixture):
         )
 
         window_minutes = float(dynamics.get("window_minutes") or 0.0)
+        last5_window = float(dynamics.get("last5_window_minutes") or 0.0)
         if (
             dynamics.get("ready") is not True
-            or window_minutes < 9.5
-            or window_minutes > 10.5
+            or window_minutes < 14.5
+            or window_minutes > 15.5
+            or dynamics.get("last5_ready") is not True
+            or last5_window < 4.5
+            or last5_window > 5.5
         ):
             print(
                 f"LIVE HOLD | fixture={fixture_id} | minute={minute} | "
-                f"reason=need_full_10m_window | window={window_minutes:.1f}m",
+                f"reason=need_15m_window_and_5m_confirmation | "
+                f"window={window_minutes:.1f}m | last5={last5_window:.1f}m",
                 flush=True,
             )
             return []
@@ -1439,8 +1444,17 @@ def analyze_live_match(fixture):
         a = {key: _v(away, key) for key in required}
         combined = {key: h[key] + a[key] for key in required}
 
+        last5_home = dynamics.get("last5_home_deltas") or {}
+        last5_away = dynamics.get("last5_away_deltas") or {}
+        if any(key not in last5_home or key not in last5_away for key in required):
+            print(f"LIVE HOLD | fixture={fixture_id} | reason=missing last5 confirmation", flush=True)
+            return []
+        h5 = {key: _v(last5_home, key) for key in required}
+        a5 = {key: _v(last5_away, key) for key in required}
+        combined5 = {key: h5[key] + a5[key] for key in required}
+
         def _pressure(values):
-            # Pressure is built only from events accumulated in this ten-minute window.
+            # Pressure is built only from events accumulated in the rolling fifteen-minute window.
             return (
                 values["shots"] * 5.0
                 + values["shots_on"] * 10.0
@@ -1451,6 +1465,8 @@ def analyze_live_match(fixture):
 
         home_pressure = _pressure(h)
         away_pressure = _pressure(a)
+        home_pressure_5 = _pressure(h5)
+        away_pressure_5 = _pressure(a5)
         total_pressure = home_pressure + away_pressure
         pressure_gap = abs(home_pressure - away_pressure)
         best_pressure = max(home_pressure, away_pressure)
@@ -1459,7 +1475,7 @@ def analyze_live_match(fixture):
         red_in_window = combined["red"] > 0
 
         # We do not have event timestamps for every stat delta. Therefore,
-        # if a goal happened anywhere in this ten-minute sample, do not use
+        # if a goal happened anywhere in this fifteen-minute sample, do not use
         # that same sample to justify another-goal prediction.
         goal_activity_ok = not score_changed
 
@@ -1471,8 +1487,8 @@ def analyze_live_match(fixture):
             if quality_score >= 82.0:
                 signals.append((market, quality_score, minute, quality_score))
 
-        # 1) NEXT GOAL HOME / AWAY — directional pressure with several valid
-        # supporting routes. Corners are useful evidence, not a mandatory condition.
+        # 1) NEXT GOAL HOME / AWAY — require sustained directional pressure
+        # over 15 minutes AND fresh attacking evidence in the last five.
         if 25 <= minute <= 78 and goal_activity_ok:
             home_support = sum((
                 h["shots_on"] >= 1,
@@ -1480,14 +1496,26 @@ def analyze_live_match(fixture):
                 h["corners"] >= 1,
                 h["dangerous"] >= 8,
             ))
+            home_fresh_support = (
+                h5["shots"] >= 1
+                and (
+                    h5["shots_on"] >= 1
+                    or h5["dangerous"] >= 4
+                    or h5["corners"] >= 1
+                )
+                and home_pressure_5 >= away_pressure_5 + 3
+                and home_pressure_5 >= 8
+            )
             if (
-                h["shots"] >= 3
-                and home_pressure >= 30
-                and home_pressure >= away_pressure + 8
+                h["shots"] >= 4
+                and h["shots_on"] >= 1
+                and home_pressure >= 36
+                and home_pressure >= away_pressure + 12
                 and home_support >= 2
+                and home_fresh_support
                 and not (goal_diff >= 3 and (home_pressure < 55 or home_pressure < away_pressure + 15))
             ):
-                p = 81 + min(5, max(0, home_pressure - 30) * 0.08) + min(3, h["shots_on"] * 1.2) + min(1, max(0, home_pressure - away_pressure - 8) * 0.04)
+                p = 81 + min(5, max(0, home_pressure - 36) * 0.08) + min(3, h["shots_on"] * 1.2) + min(1, max(0, home_pressure - away_pressure - 12) * 0.04)
                 _add("🎯 NEXT GOAL HOME", p)
 
             away_support = sum((
@@ -1496,14 +1524,26 @@ def analyze_live_match(fixture):
                 a["corners"] >= 1,
                 a["dangerous"] >= 8,
             ))
+            away_fresh_support = (
+                a5["shots"] >= 1
+                and (
+                    a5["shots_on"] >= 1
+                    or a5["dangerous"] >= 4
+                    or a5["corners"] >= 1
+                )
+                and away_pressure_5 >= home_pressure_5 + 3
+                and away_pressure_5 >= 8
+            )
             if (
-                a["shots"] >= 3
-                and away_pressure >= 30
-                and away_pressure >= home_pressure + 8
+                a["shots"] >= 4
+                and a["shots_on"] >= 1
+                and away_pressure >= 36
+                and away_pressure >= home_pressure + 12
                 and away_support >= 2
+                and away_fresh_support
                 and not (goal_diff >= 3 and (away_pressure < 55 or away_pressure < home_pressure + 15))
             ):
-                p = 81 + min(5, max(0, away_pressure - 30) * 0.08) + min(3, a["shots_on"] * 1.2) + min(1, max(0, away_pressure - home_pressure - 8) * 0.04)
+                p = 81 + min(5, max(0, away_pressure - 36) * 0.08) + min(3, a["shots_on"] * 1.2) + min(1, max(0, away_pressure - home_pressure - 12) * 0.04)
                 _add("🎯 NEXT GOAL AWAY", p)
 
         # 2) OVER 0.5 FIRST-HALF GOALS — active combined attack, without
@@ -1550,19 +1590,19 @@ def analyze_live_match(fixture):
                     p = 81 + min(5, combined["corners"] * 1.2) + min(3, total_pressure * 0.04)
                     _add("🚩 FIRST HALF OVER 1.5 CORNERS", p)
 
-        # 5) OVER 1.5 NEXT CARDS — define recent cards from rolling yellow/red
-        # deltas. Require active foul/card evidence, not a cumulative match total.
+        # 5) OVER 1.5 NEXT CARDS — require a high foul/card rate over 15m
+        # and proof that the disciplinary tempo is still active in the last 5m.
         recent_cards = combined["yellow"] + combined["red"]
+        recent_cards_5 = combined5["yellow"] + combined5["red"]
         if 70 <= minute <= 78 and goal_diff <= 2:
             card_activity = (
-                combined["fouls"] >= 5
-                and (
-                    recent_cards >= 2
-                    or (recent_cards >= 1 and combined["fouls"] >= 8)
-                )
+                combined["fouls"] >= 7
+                and recent_cards >= 2
+                and combined5["fouls"] >= 2
+                and recent_cards_5 >= 1
             )
             if card_activity:
-                p = 81 + min(5, combined["fouls"] * 0.25) + min(4, recent_cards * 1.5)
+                p = 81 + min(5, combined["fouls"] * 0.22) + min(4, recent_cards * 1.3)
                 if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
                     _add("🟨 OVER 1.5 NEXT CARDS", p)
 
@@ -9560,7 +9600,7 @@ def live_loop():
     matches = get_live_matches()
     print(
         f"LIVE SCAN | matches={len(matches)} | sent_today={sent_today} "
-        "| rolling_window=10m | prematch=OFF",
+        "| rolling_window=15m | prematch=OFF",
         flush=True,
     )
 
@@ -9579,7 +9619,7 @@ def live_loop():
             probability = float(signal[3] or 0.0)
             quality_score = probability * 0.60 + confidence * 0.40
 
-            # The analyzer has already applied the market-specific ten-minute
+            # The analyzer has already applied the market-specific fifteen-minute
             # gates. This is a final common quality floor, not a daily quota.
             if (
                 quality_score < 81.0
@@ -9640,7 +9680,7 @@ N/A (LIVE odds not used)
 
 ℹ️ Rule-based score, not a calibrated probability.
 
-📈 Activity window: last 10 minutes
+📈 Activity window: last 15 minutes (last 5m confirmed)
 """
 
         sent_ok = send_telegram(message)
