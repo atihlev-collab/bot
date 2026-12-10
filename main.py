@@ -9734,8 +9734,29 @@ def _live_worker_loop():
         time.sleep(max(0.0, LIVE_SCAN_INTERVAL - elapsed))
 
 
+def _prematch_worker_loop():
+    """Run PREMATCH independently on its configured hourly cadence."""
+    print(
+        f"PREMATCH WORKER STARTED | interval={PREMATCH_SCAN_INTERVAL}s",
+        flush=True,
+    )
+    while True:
+        scan_started = time.time()
+        try:
+            prematch_loop()
+        except Exception:
+            logging.exception("PREMATCH WORKER ERROR")
+
+        elapsed = time.time() - scan_started
+        time.sleep(max(0.0, PREMATCH_SCAN_INTERVAL - elapsed))
+
+
 if __name__ == "__main__":
-    print("MAIN V3 LIVE TEST MODE | PREMATCH DISABLED", flush=True)
+    print(
+        f"MAIN V3 | LIVE ON ({LIVE_SCAN_INTERVAL}s) | "
+        f"PREMATCH ON ({PREMATCH_SCAN_INTERVAL}s)",
+        flush=True,
+    )
     init_database()
 
     live_worker = threading.Thread(
@@ -9745,7 +9766,13 @@ if __name__ == "__main__":
     )
     live_worker.start()
 
-    # Keep the process alive. PREMATCH functions remain in the repository
-    # but are deliberately not scheduled or executed in this test system.
+    prematch_worker = threading.Thread(
+        target=_prematch_worker_loop,
+        name="prematch-scanner-worker",
+        daemon=True,
+    )
+    prematch_worker.start()
+
+    # Keep both independent scanners alive.
     while True:
         time.sleep(3600)
