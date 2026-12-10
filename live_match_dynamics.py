@@ -11,8 +11,8 @@ from contextlib import contextmanager
 
 DB_PATH = os.getenv("BOT_MATCH_DYNAMICS_DB", "bot_match_dynamics.db")
 SNAPSHOT_INTERVAL_SECONDS = 60
-DYNAMICS_WINDOW_SECONDS = 630
-MIN_DYNAMICS_AGE_SECONDS = 570
+DYNAMICS_WINDOW_SECONDS = 930
+MIN_DYNAMICS_AGE_SECONDS = 870
 
 
 def _num(value):
@@ -163,7 +163,7 @@ def record_live_snapshot(fixture_id, minute, stats, home_goals=0, away_goals=0, 
 
 
 def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=0, now=None):
-    """Return rolling deltas and a conservative no-more-goals estimate."""
+    """Return 15-minute rolling deltas, last-five-minute confirmation, and goal estimates."""
     now = float(now if now is not None else time.time())
     current = {
         "shots": _total(stats, "total shots"),
@@ -192,6 +192,11 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
         "away_deltas": {},
         "home_attack_index": 0.0,
         "away_attack_index": 0.0,
+        "last5_ready": False,
+        "last5_window_minutes": 0.0,
+        "last5_deltas": {},
+        "last5_home_deltas": {},
+        "last5_away_deltas": {},
     }
     if not fixture_id:
         return result
@@ -212,7 +217,23 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
                 int(fixture_id),
                 now - MIN_DYNAMICS_AGE_SECONDS,
                 now - DYNAMICS_WINDOW_SECONDS,
-                now - 600.0,
+                now - 900.0,
+            )).fetchone()
+            baseline_5m = conn.execute("""
+                SELECT captured_at, home_goals, away_goals, shots, shots_on, dangerous, xg,
+                       corners, fouls, yellow, red,
+                       home_shots,away_shots,home_shots_on,away_shots_on,
+                       home_dangerous,away_dangerous,home_xg,away_xg,
+                       home_corners,away_corners,home_fouls,away_fouls,
+                       home_yellow,away_yellow,home_red,away_red
+                FROM live_match_snapshots
+                WHERE fixture_id=? AND captured_at<=? AND captured_at>=?
+                ORDER BY ABS(captured_at - ?) ASC LIMIT 1
+            """, (
+                int(fixture_id),
+                now - 270.0,
+                now - 330.0,
+                now - 300.0,
             )).fetchone()
     except (sqlite3.Error, TypeError, ValueError):
         return result
@@ -276,6 +297,29 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
     }
     result["home_deltas"] = {key: round(value, 2) for key, value in home_deltas.items()}
     result["away_deltas"] = {key: round(value, 2) for key, value in away_deltas.items()}
+
+    # Independent last-five-minute confirmation prevents an old burst of
+    # pressure inside the 15-minute window from triggering a fresh signal.
+    if baseline_5m:
+        last5_age = max(1.0, now - float(baseline_5m[0]))
+        if 270.0 <= last5_age <= 330.0:
+            last5_deltas = {
+                key: max(0.0, current[key] - _num(baseline_5m[index + 3]))
+                for index, key in enumerate(old_keys)
+            }
+            last5_home_deltas = {
+                key: max(0.0, team_current["home"][key] - _num(baseline_5m[home_baseline_indices[i]]))
+                for i, key in enumerate(team_keys)
+            }
+            last5_away_deltas = {
+                key: max(0.0, team_current["away"][key] - _num(baseline_5m[away_baseline_indices[i]]))
+                for i, key in enumerate(team_keys)
+            }
+            result["last5_ready"] = True
+            result["last5_window_minutes"] = round(last5_age / 60.0, 2)
+            result["last5_deltas"] = {key: round(value, 2) for key, value in last5_deltas.items()}
+            result["last5_home_deltas"] = {key: round(value, 2) for key, value in last5_home_deltas.items()}
+            result["last5_away_deltas"] = {key: round(value, 2) for key, value in last5_away_deltas.items()}
 
     def _team_attack(values):
         raw = (
