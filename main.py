@@ -1486,7 +1486,7 @@ def analyze_live_match(fixture):
             quality_score = round(max(0.0, min(90.0, float(quality_score))), 1)
             # Shared LIVE quality floor across every market.
             # Keep market-specific rules unchanged.
-            if quality_score >= 87.0:
+            if quality_score >= 86.0:
                 signals.append((market, quality_score, minute, quality_score))
 
         # 1) NEXT GOAL HOME / AWAY — require sustained directional pressure
@@ -1569,9 +1569,10 @@ def analyze_live_match(fixture):
             if (
                 combined["shots"] >= 5
                 and combined["shots_on"] >= 2
-                and total_pressure >= 38
-                and first_half_support >= 3
+                and total_pressure >= 42
+                and first_half_support >= 4
                 and recent_goal_threat
+                and combined5["shots"] >= 2
             ):
                 p = 81 + min(5, total_pressure * 0.07) + min(3, combined["shots_on"] * 0.8)
                 _add("⚽ OVER 0.5 FIRST HALF GOALS (GOAL BEFORE HALF-TIME)", p)
@@ -1595,12 +1596,12 @@ def analyze_live_match(fixture):
         if 29 <= minute <= 38 and goal_diff <= 2:
             recent_corner_pressure = _pressure(combined5)
             if (
-                combined["corners"] >= 3
+                combined["corners"] >= 4
                 and combined5["corners"] >= 1
-                and combined["shots"] >= 3
-                and (combined["dangerous"] >= 8 or combined["shots_on"] >= 1)
-                and total_pressure >= 35
-                and recent_corner_pressure >= 8
+                and combined["shots"] >= 4
+                and (combined["dangerous"] >= 10 or combined["shots_on"] >= 2)
+                and total_pressure >= 38
+                and recent_corner_pressure >= 10
             ):
                 if betano_live_market_available(fixture_id, "FH_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.2) + min(3, total_pressure * 0.04)
