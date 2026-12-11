@@ -1567,9 +1567,9 @@ def analyze_live_match(fixture):
                 )
             )
             if (
-                combined["shots"] >= 5
+                combined["shots"] >= 6
                 and combined["shots_on"] >= 2
-                and total_pressure >= 42
+                and total_pressure >= 45
                 and first_half_support >= 4
                 and recent_goal_threat
                 and combined5["shots"] >= 2
@@ -1583,25 +1583,25 @@ def analyze_live_match(fixture):
             if (
                 combined["shots"] <= 1
                 and combined["shots_on"] == 0
-                and combined["dangerous"] <= 5
-                and combined["xg"] <= 0.05
+                and combined["dangerous"] <= 7
+                and combined["xg"] <= 0.07
                 and combined["corners"] <= 1
                 and not score_changed
                 and dynamics.get("cooling") is True
             ):
-                _add("⚽ UNDER 0.5 FIRST HALF GOALS (NO MORE GOALS BEFORE HT)", 84)
+                _add("⚽ UNDER 0.5 FIRST HALF GOALS (NO MORE GOALS BEFORE HT)", 86)
 
         # 4) FIRST HALF OVER 1.5 CORNERS — require a corner in the last
         # five minutes plus stronger 15m pressure to avoid stale corner bursts.
         if 29 <= minute <= 38 and goal_diff <= 2:
             recent_corner_pressure = _pressure(combined5)
             if (
-                combined["corners"] >= 4
+                combined["corners"] >= 5
                 and combined5["corners"] >= 1
                 and combined["shots"] >= 4
-                and (combined["dangerous"] >= 10 or combined["shots_on"] >= 2)
-                and total_pressure >= 38
-                and recent_corner_pressure >= 10
+                and (combined["dangerous"] >= 12 or combined["shots_on"] >= 2)
+                and total_pressure >= 42
+                and recent_corner_pressure >= 12
             ):
                 if betano_live_market_available(fixture_id, "FH_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.2) + min(3, total_pressure * 0.04)
@@ -1646,7 +1646,7 @@ def analyze_live_match(fixture):
         # continued attacking pressure; do not demand four simultaneous totals.
         if 72 <= minute <= 78 and goal_diff <= 2:
             if (
-                combined["corners"] >= 1
+                combined["corners"] >= 2
                 and combined["shots"] >= 3
                 and (combined["dangerous"] >= 8 or combined["shots_on"] >= 1)
                 and total_pressure >= 25
@@ -1660,13 +1660,13 @@ def analyze_live_match(fixture):
             if (
                 combined["shots"] <= 1
                 and combined["shots_on"] == 0
-                and combined["dangerous"] <= 6
-                and combined["xg"] <= 0.05
+                and combined["dangerous"] <= 7
+                and combined["xg"] <= 0.07
                 and combined["corners"] <= 1
                 and not score_changed
                 and dynamics.get("cooling") is True
             ):
-                _add("⚽ UNDER 0.5 GOALS (NO MORE GOALS)", 84)
+                _add("⚽ UNDER 0.5 GOALS (NO MORE GOALS)", 86)
 
         # 9) LATE GOAL — require a fresh last-five-minute threat and
         # at least three independent supporting indicators.
