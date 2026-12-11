@@ -9779,8 +9779,7 @@ def _prematch_worker_loop():
 
 if __name__ == "__main__":
     print(
-        f"MAIN V3 | LIVE ON ({LIVE_SCAN_INTERVAL}s) | "
-        f"PREMATCH ON ({PREMATCH_SCAN_INTERVAL}s)",
+        f"MAIN V3 | LIVE ONLY ({LIVE_SCAN_INTERVAL}s) | PREMATCH OFF",
         flush=True,
     )
     init_database()
@@ -9792,13 +9791,7 @@ if __name__ == "__main__":
     )
     live_worker.start()
 
-    prematch_worker = threading.Thread(
-        target=_prematch_worker_loop,
-        name="prematch-scanner-worker",
-        daemon=True,
-    )
-    prematch_worker.start()
-
-    # Keep both independent scanners alive.
+    # PREMATCH functions and settings remain in the file, but no
+    # PREMATCH worker is started. Only LIVE scanning runs.
     while True:
         time.sleep(3600)
