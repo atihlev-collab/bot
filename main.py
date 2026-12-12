@@ -1581,11 +1581,11 @@ def analyze_live_match(fixture):
         # both teams must be quiet across the complete rolling window.
         if 29 <= minute <= 36 and not red_in_window:
             if (
-                combined["shots"] <= 0
+                combined["shots"] <= 1
                 and combined["shots_on"] == 0
-                and combined["dangerous"] <= 5
-                and combined["xg"] <= 0.04
-                and combined["corners"] <= 0
+                and combined["dangerous"] <= 7
+                and combined["xg"] <= 0.07
+                and combined["corners"] <= 1
                 and not score_changed
                 and dynamics.get("cooling") is True
             ):
@@ -1613,9 +1613,9 @@ def analyze_live_match(fixture):
         recent_cards_5 = combined5["yellow"] + combined5["red"]
         if 70 <= minute <= 78 and goal_diff <= 2:
             card_activity = (
-                combined["fouls"] >= 9
-                and recent_cards >= 3
-                and combined5["fouls"] >= 3
+                combined["fouls"] >= 7
+                and recent_cards >= 2
+                and combined5["fouls"] >= 2
                 and recent_cards_5 >= 1
             )
             if card_activity:
@@ -1661,11 +1661,11 @@ def analyze_live_match(fixture):
         # 8) UNDER 0.5 REMAINING GOALS — keep a strict cooling requirement.
         if 70 <= minute <= 80:
             if (
-                combined["shots"] <= 0
+                combined["shots"] <= 1
                 and combined["shots_on"] == 0
-                and combined["dangerous"] <= 5
-                and combined["xg"] <= 0.04
-                and combined["corners"] <= 0
+                and combined["dangerous"] <= 7
+                and combined["xg"] <= 0.07
+                and combined["corners"] <= 1
                 and not score_changed
                 and dynamics.get("cooling") is True
             ):
