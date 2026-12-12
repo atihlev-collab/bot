@@ -1368,11 +1368,34 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
         previous = cur.fetchone()
 
         if previous is None:
+            # If the bot starts or encounters a fixture after the card, begin
+            # monitoring from this first observation instead of losing it.
+            advantaged_side = (
+                "away" if home_red > away_red
+                else "home" if away_red > home_red
+                else None
+            )
+            detected_at = now if (home_red + away_red) > 0 and advantaged_side else None
             cur.execute("""
                 INSERT INTO red_card_advantage_watch
-                    (fixture_id, home_red, away_red)
-                VALUES (?, ?, ?)
-            """, (fixture_id, home_red, away_red))
+                    (fixture_id, home_red, away_red, advantaged_side, detected_at, sent)
+                VALUES (?, ?, ?, ?, ?, 0)
+            """, (fixture_id, home_red, away_red, advantaged_side, detected_at))
+            if detected_at is not None:
+                cur.execute("""
+                    INSERT OR IGNORE INTO red_card_advantage_samples
+                        (fixture_id, captured_at, home_danger, away_danger,
+                         home_shots, away_shots, home_xg, away_xg)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    fixture_id, now, home_danger, away_danger,
+                    home_shots, away_shots, home_xg, away_xg,
+                ))
+                print(
+                    f"RED CARD WATCH INITIALIZED | fixture={fixture_id} | "
+                    f"advantage={advantaged_side} | detected_at_first_scan",
+                    flush=True,
+                )
             conn.commit()
             conn.close()
             return None
