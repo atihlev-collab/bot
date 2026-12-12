@@ -1419,11 +1419,10 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
             return None
 
         advantaged_side, detected_at, sent = watch
-        if now - float(detected_at) < 300:
-            conn.commit()
-            conn.close()
-            return None
 
+        # Save a cumulative-stat snapshot on every minute, including the
+        # first observation of the red card, so a true five-minute baseline
+        # exists when the rolling window becomes ready.
         cur.execute("""
             INSERT OR IGNORE INTO red_card_advantage_samples
                 (fixture_id, captured_at, home_danger, away_danger,
@@ -1433,6 +1432,12 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
             fixture_id, now, home_danger, away_danger,
             home_shots, away_shots, home_xg, away_xg,
         ))
+
+        if now - float(detected_at) < 300:
+            conn.commit()
+            conn.close()
+            return None
+
         cur.execute("""
             SELECT home_danger, away_danger, home_shots, away_shots,
                    home_xg, away_xg
