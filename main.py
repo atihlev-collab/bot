@@ -1488,13 +1488,25 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
             market = "🎯 NEXT GOAL AWAY"
             attacking_team = away_team
 
-        # Dangerous attacks are the key signal. Shots and xG add to the
-        # overall pressure score but are not mandatory conditions.
-        pressure_score = dangerous_delta + shots_delta * 2.0 + xg_delta * 20.0
-        if dangerous_delta < 8.0 or pressure_score < 12.0:
+        # Red-card pressure rule (rolling five minutes):
+        # Do not make Dangerous Attacks mandatory because this API field is
+        # missing/inconsistent in some competitions. Strong shot volume or
+        # xG growth can independently confirm sustained pressure.
+        pressure_score = (
+            dangerous_delta * 0.75
+            + shots_delta * 3.0
+            + xg_delta * 25.0
+        )
+        pressure_evidence = (
+            dangerous_delta >= 5.0
+            or shots_delta >= 2.0
+            or xg_delta >= 0.12
+        )
+        if not pressure_evidence or pressure_score < 8.0:
             print(
                 f"RED CARD WATCH | fixture={fixture_id} | "
                 f"side={advantaged_side} | 5m_dangerous={dangerous_delta:.1f} | "
+                f"5m_shots={shots_delta:.1f} | 5m_xg={xg_delta:.2f} | "
                 f"pressure={pressure_score:.1f} | waiting",
                 flush=True,
             )
@@ -1502,8 +1514,9 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
 
         rule_score = round(min(
             90.0,
-            86.0 + min(2.5, (dangerous_delta - 8.0) * 0.20)
-            + min(1.5, max(0.0, pressure_score - 12.0) * 0.05)
+            86.0
+            + min(1.5, max(0.0, dangerous_delta - 5.0) * 0.15)
+            + min(1.5, max(0.0, pressure_score - 8.0) * 0.08)
         ), 1)
         print(
             f"RED CARD NEXT GOAL CANDIDATE | fixture={fixture_id} | "
