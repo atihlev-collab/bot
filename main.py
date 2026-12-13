@@ -1637,16 +1637,19 @@ def analyze_live_match(fixture):
         last5_window = float(dynamics.get("last5_window_minutes") or 0.0)
         if (
             dynamics.get("ready") is not True
-            or window_minutes < 14.5
-            or window_minutes > 15.5
+            or window_minutes < 12.0
+            or window_minutes > 18.0
             or dynamics.get("last5_ready") is not True
-            or last5_window < 4.5
-            or last5_window > 5.5
+            or last5_window < 3.0
+            or last5_window > 7.0
         ):
             print(
                 f"LIVE HOLD | fixture={fixture_id} | minute={minute} | "
                 f"reason=need_15m_window_and_5m_confirmation | "
-                f"window={window_minutes:.1f}m | last5={last5_window:.1f}m",
+                f"window={window_minutes:.1f}m | last5={last5_window:.1f}m | "
+                f"snapshots={dynamics.get('snapshot_count', 0)} | "
+                f"oldest_age={dynamics.get('oldest_snapshot_age_minutes', 0.0)}m | "
+                f"latest_age={dynamics.get('latest_snapshot_age_minutes', 0.0)}m",
                 flush=True,
             )
             return [red_card_signal] if red_card_signal else []
