@@ -319,93 +319,37 @@ def get_live_matches():
 # LIVE STATISTICS
 # =========================================================
 
-# API-Football statistics request pacing and rate-limit protection.
-# Keep the worker alive and stop consuming the provider quota after a 429/rateLimit.
-LIVE_STATS_MIN_REQUEST_INTERVAL = 0.65
-LIVE_STATS_RATE_LIMIT_COOLDOWN = 65.0
-LIVE_STATS_CACHE_TTL = 50.0
-_live_stats_last_request_at = 0.0
-_live_stats_blocked_until = 0.0
-_live_stats_cache = {}
-_live_stats_cache_ttl = 50.0
-
-
 def get_statistics(fixture_id):
-    global _live_stats_last_request_at, _live_stats_blocked_until
-
-    now = time.time()
-    cached = _live_stats_cache.get(int(fixture_id))
-    if cached and now - cached[0] <= LIVE_STATS_CACHE_TTL:
-        return cached[1]
-
-    if now < _live_stats_blocked_until:
-        return []
-
-    # Pace calls so a large LIVE slate does not burst the per-minute quota.
-    wait_for = LIVE_STATS_MIN_REQUEST_INTERVAL - (now - _live_stats_last_request_at)
-    if wait_for > 0:
-        time.sleep(wait_for)
 
     try:
-        response = requests.get(
+
+        r = requests.get(
+
             f"{BASE_URL}/fixtures/statistics",
+
             headers=HEADERS,
-            params={"fixture": fixture_id},
-            timeout=20,
-        )
-        _live_stats_last_request_at = time.time()
 
-        if response.status_code == 429:
-            _live_stats_blocked_until = time.time() + LIVE_STATS_RATE_LIMIT_COOLDOWN
-            print(
-                "LIVE STATS RATE LIMIT | HTTP 429 | cooldown="
-                f"{LIVE_STATS_RATE_LIMIT_COOLDOWN:.0f}s",
-                flush=True,
-            )
-            return []
+            params={
+                "fixture": fixture_id
+            },
 
-        data = response.json()
-        errors = data.get("errors") or {}
-        rate_limited = (
-            "ratelimit" in str(errors).replace("_", "").replace(" ", "").lower()
-            or "too many requests" in str(errors).lower()
-            or "rate limit" in str(errors).lower()
-        )
-        if rate_limited:
-            _live_stats_blocked_until = time.time() + LIVE_STATS_RATE_LIMIT_COOLDOWN
-            print(
-                "LIVE STATS RATE LIMIT | provider quota reached | cooldown="
-                f"{LIVE_STATS_RATE_LIMIT_COOLDOWN:.0f}s | fixture={fixture_id}",
-                flush=True,
-            )
-            return []
+            timeout=20
 
-        stats = data.get("response") or []
-        if stats:
-            _live_stats_cache[int(fixture_id)] = (time.time(), stats)
-        # Keep cache bounded during long-running deployments.
-        if len(_live_stats_cache) > 500:
-            cutoff = time.time() - LIVE_STATS_CACHE_TTL
-            for key, value in list(_live_stats_cache.items()):
-                if value[0] < cutoff:
-                    _live_stats_cache.pop(key, None)
+        ).json()
+
         print(
-            "STATS RESULT:",
+            "STATS RAW:",
             fixture_id,
-            "| teams=", len(stats),
-            "| errors=", errors or "none",
-            flush=True,
+            r
         )
-        return stats
+        
+        return r.get(
+            "response",
+            []
+        )
 
-    except requests.exceptions.RequestException as exc:
-        print("LIVE STATS REQUEST ERROR:", fixture_id, repr(exc), flush=True)
-        return []
-    except (ValueError, TypeError, AttributeError) as exc:
-        print("LIVE STATS PARSE ERROR:", fixture_id, repr(exc), flush=True)
-        return []
-    except Exception as exc:
-        print("LIVE STATS UNEXPECTED ERROR:", fixture_id, repr(exc), flush=True)
+    except:
+
         return []
 
 # =========================================================
@@ -1370,224 +1314,6 @@ def calculate_card_pressure(
 
              
 # =========================================================
-# RED-CARD ADVANTAGE WATCH
-# =========================================================
-
-def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
-                               home_stats, away_stats):
-    """
-    Detect a newly observed red card, then check every LIVE scan whether the
-    team with the numerical advantage has sustained attacking pressure over
-    the immediately preceding five minutes. Red-card timing is the first
-    scan that observes the cumulative red-card counter increase.
-    """
-    try:
-        home_red = int(extract(home_stats, "Red Cards") or 0)
-        away_red = int(extract(away_stats, "Red Cards") or 0)
-        home_danger = float(extract(home_stats, "Dangerous Attacks") or 0)
-        away_danger = float(extract(away_stats, "Dangerous Attacks") or 0)
-        home_shots = float(extract(home_stats, "Total Shots") or 0)
-        away_shots = float(extract(away_stats, "Total Shots") or 0)
-        home_xg = float(extract(home_stats, "Expected Goals") or 0)
-        away_xg = float(extract(away_stats, "Expected Goals") or 0)
-        now = time.time()
-
-        conn = sqlite3.connect("v3_ai.db", timeout=10)
-        cur = conn.cursor()
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS red_card_advantage_watch (
-                fixture_id INTEGER PRIMARY KEY,
-                home_red INTEGER NOT NULL DEFAULT 0,
-                away_red INTEGER NOT NULL DEFAULT 0,
-                advantaged_side TEXT,
-                detected_at REAL,
-                sent INTEGER NOT NULL DEFAULT 0
-            )
-        """)
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS red_card_advantage_samples (
-                fixture_id INTEGER NOT NULL,
-                captured_at REAL NOT NULL,
-                home_danger REAL NOT NULL,
-                away_danger REAL NOT NULL,
-                home_shots REAL NOT NULL,
-                away_shots REAL NOT NULL,
-                home_xg REAL NOT NULL,
-                away_xg REAL NOT NULL,
-                PRIMARY KEY (fixture_id, captured_at)
-            )
-        """)
-        cur.execute(
-            "SELECT home_red, away_red FROM red_card_advantage_watch WHERE fixture_id=?",
-            (fixture_id,),
-        )
-        previous = cur.fetchone()
-
-        if previous is None:
-            # If the bot starts or encounters a fixture after the card, begin
-            # monitoring from this first observation instead of losing it.
-            advantaged_side = (
-                "away" if home_red > away_red
-                else "home" if away_red > home_red
-                else None
-            )
-            detected_at = now if (home_red + away_red) > 0 and advantaged_side else None
-            cur.execute("""
-                INSERT INTO red_card_advantage_watch
-                    (fixture_id, home_red, away_red, advantaged_side, detected_at, sent)
-                VALUES (?, ?, ?, ?, ?, 0)
-            """, (fixture_id, home_red, away_red, advantaged_side, detected_at))
-            if detected_at is not None:
-                cur.execute("""
-                    INSERT OR IGNORE INTO red_card_advantage_samples
-                        (fixture_id, captured_at, home_danger, away_danger,
-                         home_shots, away_shots, home_xg, away_xg)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    fixture_id, now, home_danger, away_danger,
-                    home_shots, away_shots, home_xg, away_xg,
-                ))
-                print(
-                    f"RED CARD WATCH INITIALIZED | fixture={fixture_id} | "
-                    f"advantage={advantaged_side} | detected_at_first_scan",
-                    flush=True,
-                )
-            conn.commit()
-            conn.close()
-            return None
-
-        previous_home_red, previous_away_red = int(previous[0]), int(previous[1])
-        new_red_card = (home_red + away_red) > (previous_home_red + previous_away_red)
-        if new_red_card:
-            advantaged_side = (
-                "away" if home_red > away_red
-                else "home" if away_red > home_red
-                else None
-            )
-            cur.execute("""
-                UPDATE red_card_advantage_watch
-                SET home_red=?, away_red=?, advantaged_side=?,
-                    detected_at=?, sent=0
-                WHERE fixture_id=?
-            """, (home_red, away_red, advantaged_side, now, fixture_id))
-            cur.execute(
-                "DELETE FROM red_card_advantage_samples WHERE fixture_id=?",
-                (fixture_id,),
-            )
-            print(
-                f"RED CARD DETECTED | fixture={fixture_id} | "
-                f"home_red={home_red} | away_red={away_red} | "
-                f"advantage={advantaged_side}",
-                flush=True,
-            )
-        else:
-            cur.execute("""
-                UPDATE red_card_advantage_watch
-                SET home_red=?, away_red=?
-                WHERE fixture_id=?
-            """, (home_red, away_red, fixture_id))
-
-        cur.execute("""
-            SELECT advantaged_side, detected_at, sent
-            FROM red_card_advantage_watch WHERE fixture_id=?
-        """, (fixture_id,))
-        watch = cur.fetchone()
-        if not watch or not watch[0] or watch[1] is None or int(watch[2] or 0):
-            conn.commit()
-            conn.close()
-            return None
-
-        advantaged_side, detected_at, sent = watch
-
-        # Save a cumulative-stat snapshot on every minute, including the
-        # first observation of the red card, so a true five-minute baseline
-        # exists when the rolling window becomes ready.
-        cur.execute("""
-            INSERT OR IGNORE INTO red_card_advantage_samples
-                (fixture_id, captured_at, home_danger, away_danger,
-                 home_shots, away_shots, home_xg, away_xg)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            fixture_id, now, home_danger, away_danger,
-            home_shots, away_shots, home_xg, away_xg,
-        ))
-
-        if now - float(detected_at) < 300:
-            conn.commit()
-            conn.close()
-            return None
-
-        cur.execute("""
-            SELECT home_danger, away_danger, home_shots, away_shots,
-                   home_xg, away_xg
-            FROM red_card_advantage_samples
-            WHERE fixture_id=? AND captured_at<=? AND captured_at>=?
-            ORDER BY ABS(captured_at-?) ASC LIMIT 1
-        """, (fixture_id, now - 300, float(detected_at), now - 300))
-        baseline = cur.fetchone()
-        conn.commit()
-        conn.close()
-
-        if not baseline:
-            return None
-
-        if advantaged_side == "home":
-            dangerous_delta = max(0.0, home_danger - float(baseline[0]))
-            shots_delta = max(0.0, home_shots - float(baseline[2]))
-            xg_delta = max(0.0, home_xg - float(baseline[4]))
-            market = "🎯 NEXT GOAL HOME"
-            attacking_team = home_team
-        else:
-            dangerous_delta = max(0.0, away_danger - float(baseline[1]))
-            shots_delta = max(0.0, away_shots - float(baseline[3]))
-            xg_delta = max(0.0, away_xg - float(baseline[5]))
-            market = "🎯 NEXT GOAL AWAY"
-            attacking_team = away_team
-
-        # Red-card pressure rule (rolling five minutes):
-        # Do not make Dangerous Attacks mandatory because this API field is
-        # missing/inconsistent in some competitions. Strong shot volume or
-        # xG growth can independently confirm sustained pressure.
-        pressure_score = (
-            dangerous_delta * 0.75
-            + shots_delta * 3.0
-            + xg_delta * 25.0
-        )
-        pressure_evidence = (
-            dangerous_delta >= 5.0
-            or shots_delta >= 2.0
-            or xg_delta >= 0.12
-        )
-        if not pressure_evidence or pressure_score < 8.0:
-            print(
-                f"RED CARD WATCH | fixture={fixture_id} | "
-                f"side={advantaged_side} | 5m_dangerous={dangerous_delta:.1f} | "
-                f"5m_shots={shots_delta:.1f} | 5m_xg={xg_delta:.2f} | "
-                f"pressure={pressure_score:.1f} | waiting",
-                flush=True,
-            )
-            return None
-
-        rule_score = round(min(
-            90.0,
-            86.0
-            + min(1.5, max(0.0, dangerous_delta - 5.0) * 0.15)
-            + min(1.5, max(0.0, pressure_score - 8.0) * 0.08)
-        ), 1)
-        print(
-            f"RED CARD NEXT GOAL CANDIDATE | fixture={fixture_id} | "
-            f"team={attacking_team} | 5m_dangerous={dangerous_delta:.1f} | "
-            f"pressure={pressure_score:.1f} | score={rule_score}",
-            flush=True,
-        )
-        return (market, rule_score, minute, rule_score, "RED_CARD_ADVANTAGE")
-
-    except Exception as exc:
-        print("RED CARD WATCH ERROR:", fixture_id, repr(exc), flush=True)
-        return None
-
-
-# =========================================================
 # LIVE ANALYSIS
 # =========================================================
 
@@ -1600,6 +1326,8 @@ def analyze_live_match(fixture):
     try:
         fixture_id = int(fixture["fixture"]["id"])
         minute = int(fixture["fixture"]["status"].get("elapsed") or 0)
+        if minute < 20 or minute > 90:
+            return []
 
         home_team = fixture["teams"]["home"]["name"]
         away_team = fixture["teams"]["away"]["name"]
@@ -1623,14 +1351,6 @@ def analyze_live_match(fixture):
         if not isinstance(stats, list) or len(stats) < 2:
             return []
         home_stats, away_stats = stats[0], stats[1]
-
-        # Dedicated red-card advantage monitor: evaluate a rolling five-minute
-        # attacking window on every 60-second LIVE scan after a red card.
-        red_card_signal = monitor_red_card_advantage(
-            fixture_id, minute, home_team, away_team, home_stats, away_stats
-        )
-        if minute < 20 or minute > 90:
-            return [red_card_signal] if red_card_signal else []
         home_score = fixture["goals"].get("home") or 0
         away_score = fixture["goals"].get("away") or 0
         goal_diff = abs(home_score - away_score)
@@ -1658,7 +1378,7 @@ def analyze_live_match(fixture):
                 f"LIVE HOLD | fixture={fixture_id} | reason=missing essential shots/corners",
                 flush=True,
             )
-            return [red_card_signal] if red_card_signal else []
+            return []
 
         dynamics_stats = {
             "home": {
@@ -1702,13 +1422,10 @@ def analyze_live_match(fixture):
             print(
                 f"LIVE HOLD | fixture={fixture_id} | minute={minute} | "
                 f"reason=need_15m_window_and_5m_confirmation | "
-                f"window={window_minutes:.1f}m | last5={last5_window:.1f}m | "
-                f"snapshots={int(dynamics.get('snapshot_count') or 0)} | "
-                f"oldest_snapshot={float(dynamics.get('oldest_snapshot_age_minutes') or 0.0):.1f}m | "
-                f"latest_snapshot_age={float(dynamics.get('latest_snapshot_age_minutes') or 0.0):.1f}m",
+                f"window={window_minutes:.1f}m | last5={last5_window:.1f}m",
                 flush=True,
             )
-            return [red_card_signal] if red_card_signal else []
+            return []
 
         home = dynamics.get("home_deltas") or {}
         away = dynamics.get("away_deltas") or {}
@@ -1762,7 +1479,7 @@ def analyze_live_match(fixture):
         # that same sample to justify another-goal prediction.
         goal_activity_ok = not score_changed
 
-        signals = [red_card_signal] if red_card_signal else []
+        signals = []
 
         def _add(market, quality_score):
             # This is a rule-based quality score, not a statistically calibrated probability.
@@ -9998,17 +9715,6 @@ N/A (LIVE odds not used)
         sent_ok = send_telegram(message)
         if not sent_ok:
             continue
-
-        if len(signal) > 4 and signal[4] == "RED_CARD_ADVANTAGE":
-            watch_conn = sqlite3.connect("v3_ai.db", timeout=10)
-            try:
-                watch_conn.execute(
-                    "UPDATE red_card_advantage_watch SET sent=1 WHERE fixture_id=?",
-                    (fixture_id,),
-                )
-                watch_conn.commit()
-            finally:
-                watch_conn.close()
 
         sent_at = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
         conn = sqlite3.connect("v3_ai.db")
