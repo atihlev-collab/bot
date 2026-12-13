@@ -10,11 +10,11 @@ import time
 from contextlib import contextmanager
 
 DB_PATH = os.getenv("BOT_MATCH_DYNAMICS_DB", "v3_ai.db")
-SNAPSHOT_INTERVAL_SECONDS = 60
-DYNAMICS_WINDOW_SECONDS = 1080
-MIN_DYNAMICS_AGE_SECONDS = 720
-LAST5_WINDOW_MIN_SECONDS = 180
-LAST5_WINDOW_MAX_SECONDS = 420
+SNAPSHOT_INTERVAL_SECONDS = 45
+DYNAMICS_WINDOW_SECONDS = 1200
+MIN_DYNAMICS_AGE_SECONDS = 600
+LAST5_WINDOW_MIN_SECONDS = 150
+LAST5_WINDOW_MAX_SECONDS = 480
 
 
 def _num(value):
@@ -142,12 +142,20 @@ def record_live_snapshot(fixture_id, minute, stats, home_goals=0, away_goals=0, 
     try:
         with _database() as conn:
             latest = conn.execute(
-                "SELECT captured_at FROM live_match_snapshots "
+                "SELECT captured_at, minute, home_goals, away_goals FROM live_match_snapshots "
                 "WHERE fixture_id=? ORDER BY captured_at DESC LIMIT 1",
                 (int(fixture_id),),
             ).fetchone()
-            if latest and now - float(latest[0]) < SNAPSHOT_INTERVAL_SECONDS:
-                return
+            # De-duplicate rapid identical polls, but retain changed match states.
+            if latest:
+                latest_at, latest_minute, latest_home, latest_away = latest
+                same_match_state = (
+                    int(minute) == int(latest_minute)
+                    and int(home_goals) == int(latest_home)
+                    and int(away_goals) == int(latest_away)
+                )
+                if same_match_state and now - float(latest_at) < SNAPSHOT_INTERVAL_SECONDS:
+                    return
             conn.execute("""
                 INSERT INTO live_match_snapshots (
                     fixture_id,captured_at,minute,home_goals,away_goals,
