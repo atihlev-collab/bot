@@ -11,8 +11,10 @@ from contextlib import contextmanager
 
 DB_PATH = os.getenv("BOT_MATCH_DYNAMICS_DB", "bot_match_dynamics.db")
 SNAPSHOT_INTERVAL_SECONDS = 60
-DYNAMICS_WINDOW_SECONDS = 930
-MIN_DYNAMICS_AGE_SECONDS = 870
+DYNAMICS_WINDOW_SECONDS = 1080
+MIN_DYNAMICS_AGE_SECONDS = 720
+LAST5_WINDOW_MIN_SECONDS = 180
+LAST5_WINDOW_MAX_SECONDS = 420
 
 
 def _num(value):
@@ -49,7 +51,9 @@ def _database():
 
 
 def _connect():
-    conn = sqlite3.connect(DB_PATH, timeout=5)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS live_match_snapshots (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -249,8 +253,8 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
                 ORDER BY ABS(captured_at - ?) ASC LIMIT 1
             """, (
                 int(fixture_id),
-                now - 120.0,
-                now - 480.0,
+                now - LAST5_WINDOW_MIN_SECONDS,
+                now - LAST5_WINDOW_MAX_SECONDS,
                 now - 300.0,
             )).fetchone()
     except (sqlite3.Error, TypeError, ValueError):
@@ -323,7 +327,7 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
         # Allow normal scan/API timing jitter around the five-minute target.
         # Deltas are normalized to a five-minute equivalent so existing market
         # thresholds remain comparable when the selected snapshot is 3.5–6.5m old.
-        if 120.0 <= last5_age <= 480.0:
+        if LAST5_WINDOW_MIN_SECONDS <= last5_age <= LAST5_WINDOW_MAX_SECONDS:
             scale_5m = 300.0 / last5_age
             last5_deltas = {
                 key: max(0.0, current[key] - _num(baseline_5m[index + 3])) * scale_5m
