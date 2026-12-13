@@ -9,7 +9,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
-DB_PATH = os.getenv("BOT_MATCH_DYNAMICS_DB", "bot_match_dynamics.db")
+DB_PATH = os.getenv("BOT_MATCH_DYNAMICS_DB", "v3_ai.db")
 SNAPSHOT_INTERVAL_SECONDS = 60
 DYNAMICS_WINDOW_SECONDS = 1080
 MIN_DYNAMICS_AGE_SECONDS = 720
