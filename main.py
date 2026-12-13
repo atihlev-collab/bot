@@ -323,6 +323,7 @@ def get_live_matches():
 # Keep the worker alive and stop consuming the provider quota after a 429/rateLimit.
 LIVE_STATS_MIN_REQUEST_INTERVAL = 0.30
 LIVE_STATS_RATE_LIMIT_COOLDOWN = 65.0
+LIVE_STATS_CACHE_TTL = 50.0
 _live_stats_last_request_at = 0.0
 _live_stats_blocked_until = 0.0
 _live_stats_cache = {}
