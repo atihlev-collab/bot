@@ -197,12 +197,30 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
         "last5_deltas": {},
         "last5_home_deltas": {},
         "last5_away_deltas": {},
+        "snapshot_count": 0,
+        "oldest_snapshot_age_minutes": 0.0,
+        "latest_snapshot_age_minutes": 0.0,
     }
     if not fixture_id:
         return result
 
     try:
-        with _connect() as conn:
+        with _database() as conn:
+            snapshot_health = conn.execute(
+                "SELECT COUNT(*), MIN(captured_at), MAX(captured_at) "
+                "FROM live_match_snapshots WHERE fixture_id=?",
+                (int(fixture_id),),
+            ).fetchone()
+            if snapshot_health:
+                result["snapshot_count"] = int(snapshot_health[0] or 0)
+                if snapshot_health[1] is not None:
+                    result["oldest_snapshot_age_minutes"] = round(
+                        max(0.0, now - float(snapshot_health[1])) / 60.0, 2
+                    )
+                if snapshot_health[2] is not None:
+                    result["latest_snapshot_age_minutes"] = round(
+                        max(0.0, now - float(snapshot_health[2])) / 60.0, 2
+                    )
             baseline = conn.execute("""
                 SELECT captured_at, home_goals, away_goals, shots, shots_on, dangerous, xg,
                        corners, fouls, yellow, red,
