@@ -319,37 +319,92 @@ def get_live_matches():
 # LIVE STATISTICS
 # =========================================================
 
+# API-Football statistics request pacing and rate-limit protection.
+# Keep the worker alive and stop consuming the provider quota after a 429/rateLimit.
+LIVE_STATS_MIN_REQUEST_INTERVAL = 0.30
+LIVE_STATS_RATE_LIMIT_COOLDOWN = 65.0
+_live_stats_last_request_at = 0.0
+_live_stats_blocked_until = 0.0
+_live_stats_cache = {}
+_live_stats_cache_ttl = 50.0
+
+
 def get_statistics(fixture_id):
+    global _live_stats_last_request_at, _live_stats_blocked_until
+
+    now = time.time()
+    cached = _live_stats_cache.get(int(fixture_id))
+    if cached and now - cached[0] <= LIVE_STATS_CACHE_TTL:
+        return cached[1]
+
+    if now < _live_stats_blocked_until:
+        return []
+
+    # Pace calls so a large LIVE slate does not burst the per-minute quota.
+    wait_for = LIVE_STATS_MIN_REQUEST_INTERVAL - (now - _live_stats_last_request_at)
+    if wait_for > 0:
+        time.sleep(wait_for)
 
     try:
-
-        r = requests.get(
-
+        response = requests.get(
             f"{BASE_URL}/fixtures/statistics",
-
             headers=HEADERS,
+            params={"fixture": fixture_id},
+            timeout=20,
+        )
+        _live_stats_last_request_at = time.time()
 
-            params={
-                "fixture": fixture_id
-            },
+        if response.status_code == 429:
+            _live_stats_blocked_until = time.time() + LIVE_STATS_RATE_LIMIT_COOLDOWN
+            print(
+                "LIVE STATS RATE LIMIT | HTTP 429 | cooldown="
+                f"{LIVE_STATS_RATE_LIMIT_COOLDOWN:.0f}s",
+                flush=True,
+            )
+            return []
 
-            timeout=20
+        data = response.json()
+        errors = data.get("errors") or {}
+        rate_limited = (
+            "ratelimit" in str(errors).replace("_", "").replace(" ", "").lower()
+            or "too many requests" in str(errors).lower()
+            or "rate limit" in str(errors).lower()
+        )
+        if rate_limited:
+            _live_stats_blocked_until = time.time() + LIVE_STATS_RATE_LIMIT_COOLDOWN
+            print(
+                "LIVE STATS RATE LIMIT | provider quota reached | cooldown="
+                f"{LIVE_STATS_RATE_LIMIT_COOLDOWN:.0f}s | fixture={fixture_id}",
+                flush=True,
+            )
+            return []
 
-        ).json()
-
+        stats = data.get("response") or []
+        if stats:
+            _live_stats_cache[int(fixture_id)] = (time.time(), stats)
+        # Keep cache bounded during long-running deployments.
+        if len(_live_stats_cache) > 500:
+            cutoff = time.time() - LIVE_STATS_CACHE_TTL
+            for key, value in list(_live_stats_cache.items()):
+                if value[0] < cutoff:
+                    _live_stats_cache.pop(key, None)
         print(
-            "STATS RAW:",
+            "STATS RESULT:",
             fixture_id,
-            r
+            "| teams=", len(stats),
+            "| errors=", errors or "none",
+            flush=True,
         )
-        
-        return r.get(
-            "response",
-            []
-        )
+        return stats
 
-    except:
-
+    except requests.exceptions.RequestException as exc:
+        print("LIVE STATS REQUEST ERROR:", fixture_id, repr(exc), flush=True)
+        return []
+    except (ValueError, TypeError, AttributeError) as exc:
+        print("LIVE STATS PARSE ERROR:", fixture_id, repr(exc), flush=True)
+        return []
+    except Exception as exc:
+        print("LIVE STATS UNEXPECTED ERROR:", fixture_id, repr(exc), flush=True)
         return []
 
 # =========================================================
