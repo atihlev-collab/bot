@@ -231,8 +231,8 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
                 ORDER BY ABS(captured_at - ?) ASC LIMIT 1
             """, (
                 int(fixture_id),
-                now - 210.0,
-                now - 390.0,
+                now - 120.0,
+                now - 480.0,
                 now - 300.0,
             )).fetchone()
     except (sqlite3.Error, TypeError, ValueError):
