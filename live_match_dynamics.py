@@ -305,7 +305,7 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
         # Allow normal scan/API timing jitter around the five-minute target.
         # Deltas are normalized to a five-minute equivalent so existing market
         # thresholds remain comparable when the selected snapshot is 3.5–6.5m old.
-        if 210.0 <= last5_age <= 390.0:
+        if 120.0 <= last5_age <= 480.0:
             scale_5m = 300.0 / last5_age
             last5_deltas = {
                 key: max(0.0, current[key] - _num(baseline_5m[index + 3])) * scale_5m
