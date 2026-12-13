@@ -321,7 +321,7 @@ def get_live_matches():
 
 # API-Football statistics request pacing and rate-limit protection.
 # Keep the worker alive and stop consuming the provider quota after a 429/rateLimit.
-LIVE_STATS_MIN_REQUEST_INTERVAL = 0.30
+LIVE_STATS_MIN_REQUEST_INTERVAL = 0.65
 LIVE_STATS_RATE_LIMIT_COOLDOWN = 65.0
 LIVE_STATS_CACHE_TTL = 50.0
 _live_stats_last_request_at = 0.0
