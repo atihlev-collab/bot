@@ -1702,7 +1702,10 @@ def analyze_live_match(fixture):
             print(
                 f"LIVE HOLD | fixture={fixture_id} | minute={minute} | "
                 f"reason=need_15m_window_and_5m_confirmation | "
-                f"window={window_minutes:.1f}m | last5={last5_window:.1f}m",
+                f"window={window_minutes:.1f}m | last5={last5_window:.1f}m | "
+                f"snapshots={int(dynamics.get('snapshot_count') or 0)} | "
+                f"oldest_snapshot={float(dynamics.get('oldest_snapshot_age_minutes') or 0.0):.1f}m | "
+                f"latest_snapshot_age={float(dynamics.get('latest_snapshot_age_minutes') or 0.0):.1f}m",
                 flush=True,
             )
             return [red_card_signal] if red_card_signal else []
