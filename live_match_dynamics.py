@@ -231,8 +231,8 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
                 ORDER BY ABS(captured_at - ?) ASC LIMIT 1
             """, (
                 int(fixture_id),
-                now - 270.0,
-                now - 330.0,
+                now - 210.0,
+                now - 390.0,
                 now - 300.0,
             )).fetchone()
     except (sqlite3.Error, TypeError, ValueError):
@@ -302,21 +302,26 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
     # pressure inside the 15-minute window from triggering a fresh signal.
     if baseline_5m:
         last5_age = max(1.0, now - float(baseline_5m[0]))
-        if 270.0 <= last5_age <= 330.0:
+        # Allow normal scan/API timing jitter around the five-minute target.
+        # Deltas are normalized to a five-minute equivalent so existing market
+        # thresholds remain comparable when the selected snapshot is 3.5–6.5m old.
+        if 210.0 <= last5_age <= 390.0:
+            scale_5m = 300.0 / last5_age
             last5_deltas = {
-                key: max(0.0, current[key] - _num(baseline_5m[index + 3]))
+                key: max(0.0, current[key] - _num(baseline_5m[index + 3])) * scale_5m
                 for index, key in enumerate(old_keys)
             }
             last5_home_deltas = {
-                key: max(0.0, team_current["home"][key] - _num(baseline_5m[home_baseline_indices[i]]))
+                key: max(0.0, team_current["home"][key] - _num(baseline_5m[home_baseline_indices[i]])) * scale_5m
                 for i, key in enumerate(team_keys)
             }
             last5_away_deltas = {
-                key: max(0.0, team_current["away"][key] - _num(baseline_5m[away_baseline_indices[i]]))
+                key: max(0.0, team_current["away"][key] - _num(baseline_5m[away_baseline_indices[i]])) * scale_5m
                 for i, key in enumerate(team_keys)
             }
             result["last5_ready"] = True
-            result["last5_window_minutes"] = round(last5_age / 60.0, 2)
+            result["last5_window_minutes"] = 5.0
+            result["last5_sample_age_minutes"] = round(last5_age / 60.0, 2)
             result["last5_deltas"] = {key: round(value, 2) for key, value in last5_deltas.items()}
             result["last5_home_deltas"] = {key: round(value, 2) for key, value in last5_home_deltas.items()}
             result["last5_away_deltas"] = {key: round(value, 2) for key, value in last5_away_deltas.items()}
