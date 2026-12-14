@@ -85,7 +85,17 @@ def _connect():
             home_yellow REAL NOT NULL DEFAULT 0,
             away_yellow REAL NOT NULL DEFAULT 0,
             home_red REAL NOT NULL DEFAULT 0,
-            away_red REAL NOT NULL DEFAULT 0
+            away_red REAL NOT NULL DEFAULT 0,
+            home_dangerous_valid INTEGER NOT NULL DEFAULT 0,
+            away_dangerous_valid INTEGER NOT NULL DEFAULT 0,
+            home_xg_valid INTEGER NOT NULL DEFAULT 0,
+            away_xg_valid INTEGER NOT NULL DEFAULT 0,
+            home_fouls_valid INTEGER NOT NULL DEFAULT 0,
+            away_fouls_valid INTEGER NOT NULL DEFAULT 0,
+            home_yellow_valid INTEGER NOT NULL DEFAULT 0,
+            away_yellow_valid INTEGER NOT NULL DEFAULT 0,
+            home_red_valid INTEGER NOT NULL DEFAULT 0,
+            away_red_valid INTEGER NOT NULL DEFAULT 0
         )
     """)
     existing = {row[1] for row in conn.execute("PRAGMA table_info(live_match_snapshots)")}
@@ -94,6 +104,11 @@ def _connect():
         "home_dangerous", "away_dangerous", "home_xg", "away_xg",
         "home_corners", "away_corners", "home_fouls", "away_fouls",
         "home_yellow", "away_yellow", "home_red", "away_red",
+        "home_dangerous_valid", "away_dangerous_valid",
+        "home_xg_valid", "away_xg_valid",
+        "home_fouls_valid", "away_fouls_valid",
+        "home_yellow_valid", "away_yellow_valid",
+        "home_red_valid", "away_red_valid",
     ):
         if column not in existing:
             conn.execute(
@@ -138,6 +153,16 @@ def record_live_snapshot(fixture_id, minute, stats, home_goals=0, away_goals=0, 
         _num((stats.get("away") or {}).get("yellow cards")),
         _num((stats.get("home") or {}).get("red cards")),
         _num((stats.get("away") or {}).get("red cards")),
+        int((stats.get("home") or {}).get("dangerous attacks") is not None),
+        int((stats.get("away") or {}).get("dangerous attacks") is not None),
+        int((stats.get("home") or {}).get("expected goals") is not None),
+        int((stats.get("away") or {}).get("expected goals") is not None),
+        int((stats.get("home") or {}).get("fouls") is not None),
+        int((stats.get("away") or {}).get("fouls") is not None),
+        int((stats.get("home") or {}).get("yellow cards") is not None),
+        int((stats.get("away") or {}).get("yellow cards") is not None),
+        int((stats.get("home") or {}).get("red cards") is not None),
+        int((stats.get("away") or {}).get("red cards") is not None),
     )
     try:
         with _database() as conn:
@@ -163,8 +188,13 @@ def record_live_snapshot(fixture_id, minute, stats, home_goals=0, away_goals=0, 
                     home_shots,away_shots,home_shots_on,away_shots_on,
                     home_dangerous,away_dangerous,home_xg,away_xg,
                     home_corners,away_corners,home_fouls,away_fouls,
-                    home_yellow,away_yellow,home_red,away_red
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    home_yellow,away_yellow,home_red,away_red,
+                    home_dangerous_valid,away_dangerous_valid,
+                    home_xg_valid,away_xg_valid,
+                    home_fouls_valid,away_fouls_valid,
+                    home_yellow_valid,away_yellow_valid,
+                    home_red_valid,away_red_valid
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, row)
             conn.execute(
                 "DELETE FROM live_match_snapshots WHERE captured_at < ?",
@@ -239,7 +269,17 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
                        home_shots,away_shots,home_shots_on,away_shots_on,
                        home_dangerous,away_dangerous,home_xg,away_xg,
                        home_corners,away_corners,home_fouls,away_fouls,
-                       home_yellow,away_yellow,home_red,away_red
+                       home_yellow,away_yellow,home_red,away_red,
+                       home_dangerous_valid,away_dangerous_valid,
+                       home_xg_valid,away_xg_valid,
+                       home_fouls_valid,away_fouls_valid,
+                       home_yellow_valid,away_yellow_valid,
+                       home_red_valid,away_red_valid,
+                       home_dangerous_valid,away_dangerous_valid,
+                       home_xg_valid,away_xg_valid,
+                       home_fouls_valid,away_fouls_valid,
+                       home_yellow_valid,away_yellow_valid,
+                       home_red_valid,away_red_valid
                 FROM live_match_snapshots
                 WHERE fixture_id=? AND captured_at<=? AND captured_at>=?
                 ORDER BY ABS(captured_at - ?) ASC LIMIT 1
@@ -376,8 +416,18 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
     )
     attack_index = min(100.0, attack_index * (5.0 / max(2.0, window_minutes)))
     result["attack_index"] = round(attack_index, 1)
+    # A quiet-match/UNDER signal is allowed only when dangerous-attacks and
+    # xG were genuinely supplied for both teams now and at the 15m baseline.
+    optional_stats_valid = (
+        (stats.get("home") or {}).get("dangerous attacks") is not None
+        and (stats.get("away") or {}).get("dangerous attacks") is not None
+        and (stats.get("home") or {}).get("expected goals") is not None
+        and (stats.get("away") or {}).get("expected goals") is not None
+        and all(bool(baseline[index]) for index in (27, 28, 29, 30))
+    )
     result["cooling"] = (
-        deltas["shots"] <= 1
+        optional_stats_valid
+        and deltas["shots"] <= 1
         and deltas["shots_on"] == 0
         and deltas["dangerous"] < 5
         and deltas["xg"] < 0.03
