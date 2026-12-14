@@ -1325,6 +1325,22 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
     scan that observes the cumulative red-card counter increase.
     """
     try:
+        def _has_stat(team_stats, name):
+            wanted = name.strip().lower().replace("_", " ")
+            return any(
+                str(item.get("type") or "").strip().lower().replace("_", " ") == wanted
+                and item.get("value") not in (None, "")
+                for item in (team_stats or {}).get("statistics", [])
+                if isinstance(item, dict)
+            )
+
+        if not _has_stat(home_stats, "Red Cards") or not _has_stat(away_stats, "Red Cards"):
+            print(
+                f"RED CARD WATCH HOLD | fixture={fixture_id} | reason=red_card_stats_unavailable",
+                flush=True,
+            )
+            return None
+
         home_red = int(extract(home_stats, "Red Cards") or 0)
         away_red = int(extract(away_stats, "Red Cards") or 0)
         home_danger = float(extract(home_stats, "Dangerous Attacks") or 0)
@@ -1579,9 +1595,9 @@ def analyze_live_match(fixture):
         goal_diff = abs(home_score - away_score)
 
         def _stat_present(team_stats, name):
-            wanted = name.strip().lower()
+            wanted = name.strip().lower().replace("_", " ")
             return any(
-                str(item.get("type") or "").strip().lower() == wanted
+                str(item.get("type") or "").strip().lower().replace("_", " ") == wanted
                 and item.get("value") not in (None, "")
                 for item in (team_stats or {}).get("statistics", [])
                 if isinstance(item, dict)
@@ -9876,9 +9892,9 @@ def live_loop():
             # The analyzer has already applied the market-specific fifteen-minute
             # gates. This is a final common quality floor, not a daily quota.
             if (
-                quality_score < 82.0
-                or probability < 82.0
-                or confidence < 82.0
+                quality_score < 86.0
+                or probability < 86.0
+                or confidence < 86.0
             ):
                 print(
                     "LIVE QUALITY REJECT:",
