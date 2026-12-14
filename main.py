@@ -10023,7 +10023,6 @@ if __name__ == "__main__":
     )
     init_database()
 
-    send_telegram("🧪 TELEGRAM CONNECTION TEST | MAIN 3 | If you see this, bot delivery works.")
 
     live_worker = threading.Thread(
         target=_live_worker_loop,
