@@ -1495,7 +1495,7 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
         conn.commit()
         conn.close()
 
-        if len(rows) < 5 or (float(rows[-1][0]) - float(rows[0][0])) < 240:
+        if len(rows) < 6 or (float(rows[-1][0]) - float(rows[0][0])) < 240:
             print(
                 f"RED CARD WATCH HOLD | fixture={fixture_id} | "
                 f"reason=not_enough_1m_samples | samples={len(rows)}",
