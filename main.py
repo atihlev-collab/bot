@@ -891,6 +891,36 @@ def extract(team, stat_name):
     return 0
 
 
+def extract_optional(team, stat_name):
+    """Return None when an optional provider statistic is absent or null."""
+    aliases = {
+        "expected goals": {"expected goals", "expected_goals", "expected goals (xg)", "xg"},
+        "dangerous attacks": {"dangerous attacks", "dangerous attack"},
+    }
+
+    def normalize(value):
+        return " ".join(
+            str(value or "").strip().lower().replace("_", " ").split()
+        )
+
+    wanted = normalize(stat_name)
+    accepted = aliases.get(wanted, {wanted})
+    try:
+        for stat in team.get("statistics", []):
+            if normalize(stat.get("type")) not in accepted:
+                continue
+            value = stat.get("value")
+            if value is None or value == "":
+                return None
+            if isinstance(value, str):
+                value = value.replace("%", "").strip()
+            number = float(value)
+            return int(number) if number.is_integer() else number
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return None
+
+
 # =========================================================
 # PRESSURE ENGINE
 # =========================================================
@@ -1633,8 +1663,8 @@ def analyze_live_match(fixture):
             "home": {
                 "total shots": extract(home_stats, "Total Shots"),
                 "shots on goal": extract(home_stats, "Shots on Goal"),
-                "dangerous attacks": extract(home_stats, "Dangerous Attacks"),
-                "expected goals": extract(home_stats, "Expected Goals"),
+                "dangerous attacks": extract_optional(home_stats, "Dangerous Attacks"),
+                "expected goals": extract_optional(home_stats, "Expected Goals"),
                 "corner kicks": extract(home_stats, "Corner Kicks"),
                 "fouls": extract(home_stats, "Fouls"),
                 "yellow cards": extract(home_stats, "Yellow Cards"),
@@ -1643,8 +1673,8 @@ def analyze_live_match(fixture):
             "away": {
                 "total shots": extract(away_stats, "Total Shots"),
                 "shots on goal": extract(away_stats, "Shots on Goal"),
-                "dangerous attacks": extract(away_stats, "Dangerous Attacks"),
-                "expected goals": extract(away_stats, "Expected Goals"),
+                "dangerous attacks": extract_optional(away_stats, "Dangerous Attacks"),
+                "expected goals": extract_optional(away_stats, "Expected Goals"),
                 "corner kicks": extract(away_stats, "Corner Kicks"),
                 "fouls": extract(away_stats, "Fouls"),
                 "yellow cards": extract(away_stats, "Yellow Cards"),
@@ -1704,6 +1734,21 @@ def analyze_live_match(fixture):
         a5 = {key: _v(last5_away, key) for key in required}
         combined5 = {key: h5[key] + a5[key] for key in required}
 
+        def _support_pass(conditions, availability):
+            # Keep every available support condition; ignore only provider fields
+            # confirmed absent from either current stats or the 15m baseline.
+            applicable = [
+                bool(condition)
+                for condition, is_available in zip(conditions, availability)
+                if is_available
+            ]
+            return bool(applicable) and all(applicable)
+
+        support_availability = {
+            "dangerous": bool(dynamics.get("home_dangerous_valid")) and bool(dynamics.get("away_dangerous_valid")),
+            "xg": bool(dynamics.get("home_xg_valid")) and bool(dynamics.get("away_xg_valid")),
+        }
+
         def _pressure(values):
             # Pressure is built only from events accumulated in the rolling fifteen-minute window.
             return (
@@ -1743,12 +1788,11 @@ def analyze_live_match(fixture):
         # 1) NEXT GOAL HOME / AWAY — require sustained directional pressure
         # over 15 minutes AND fresh attacking evidence in the last five.
         if 25 <= minute <= 78 and goal_activity_ok:
-            home_support = sum((
-                h["shots_on"] >= 1,
-                h["xg"] >= 0.08,
-                h["corners"] >= 1,
-                h["dangerous"] >= 8,
-            ))
+            home_support_ok = _support_pass(
+                (h["shots_on"] >= 1, h["xg"] >= 0.08,
+                 h["corners"] >= 1, h["dangerous"] >= 8),
+                (True, support_availability["xg"], True, support_availability["dangerous"]),
+            )
             home_fresh_support = (
                 h5["shots"] >= 3
                 and (
@@ -1764,19 +1808,18 @@ def analyze_live_match(fixture):
                 and h["shots_on"] >= 4
                 and home_pressure >= 56
                 and home_pressure >= away_pressure + 26
-                and home_support >= 4
+                and home_support_ok
                 and home_fresh_support
                 and not (goal_diff >= 3 and (home_pressure < 55 or home_pressure < away_pressure + 15))
             ):
                 p = 81 + min(5, max(0, home_pressure - 36) * 0.08) + min(3, h["shots_on"] * 1.2) + min(1, max(0, home_pressure - away_pressure - 12) * 0.04)
                 _add("🎯 NEXT GOAL HOME", p)
 
-            away_support = sum((
-                a["shots_on"] >= 1,
-                a["xg"] >= 0.08,
-                a["corners"] >= 1,
-                a["dangerous"] >= 8,
-            ))
+            away_support_ok = _support_pass(
+                (a["shots_on"] >= 1, a["xg"] >= 0.08,
+                 a["corners"] >= 1, a["dangerous"] >= 8),
+                (True, support_availability["xg"], True, support_availability["dangerous"]),
+            )
             away_fresh_support = (
                 a5["shots"] >= 3
                 and (
@@ -1792,7 +1835,7 @@ def analyze_live_match(fixture):
                 and a["shots_on"] >= 4
                 and away_pressure >= 56
                 and away_pressure >= home_pressure + 26
-                and away_support >= 4
+                and away_support_ok
                 and away_fresh_support
                 and not (goal_diff >= 3 and (away_pressure < 55 or away_pressure < home_pressure + 15))
             ):
@@ -1803,12 +1846,11 @@ def analyze_live_match(fixture):
         # results: require stronger total pressure AND a fresh last-five-minute
         # goal threat, not just older activity inside the 15m window.
         if 20 <= minute <= 40 and goal_activity_ok and not red_in_window:
-            first_half_support = sum((
-                combined["dangerous"] >= 12,
-                combined["xg"] >= 0.22,
-                combined["corners"] >= 3,
-                best_pressure >= 32,
-            ))
+            first_half_support_ok = _support_pass(
+                (combined["dangerous"] >= 12, combined["xg"] >= 0.22,
+                 combined["corners"] >= 3, best_pressure >= 32),
+                (support_availability["dangerous"], support_availability["xg"], True, True),
+            )
             recent_goal_threat = (
                 combined5["shots"] >= 2
                 and (
@@ -1821,7 +1863,7 @@ def analyze_live_match(fixture):
                 combined["shots"] >= 7
                 and combined["shots_on"] >= 3
                 and total_pressure >= 55
-                and first_half_support >= 4
+                and first_half_support_ok
                 and recent_goal_threat
                 and combined5["shots"] >= 2
             ):
@@ -1934,12 +1976,11 @@ def analyze_live_match(fixture):
         # 9) LATE GOAL — require a fresh last-five-minute threat and
         # at least three independent supporting indicators.
         if 75 <= minute <= 85 and goal_activity_ok and not red_in_window and goal_diff <= 1:
-            late_support = sum((
-                combined["dangerous"] >= 15,
-                combined["xg"] >= 0.25,
-                combined["corners"] >= 3,
-                total_pressure >= 45,
-            ))
+            late_support_ok = _support_pass(
+                (combined["dangerous"] >= 15, combined["xg"] >= 0.25,
+                 combined["corners"] >= 3, total_pressure >= 45),
+                (support_availability["dangerous"], support_availability["xg"], True, True),
+            )
             recent_late_threat = (
                 combined5["shots"] >= 2
                 and (
@@ -1951,7 +1992,7 @@ def analyze_live_match(fixture):
             if (
                 combined["shots"] >= 6
                 and combined["shots_on"] >= 3
-                and late_support >= 4
+                and late_support_ok
                 and combined5["shots"] >= 3
                 and (
                     combined5["shots_on"] >= 1
@@ -1967,7 +2008,8 @@ def analyze_live_match(fixture):
             f"LIVE 15M | {home_team} vs {away_team} | minute={minute} | "
             f"window={window_minutes:.1f}m | H={h} | A={a} | "
             f"pressure={home_pressure:.1f}:{away_pressure:.1f} | "
-            f"score_changed={score_changed} | signals={len(signals)}",
+            f"score_changed={score_changed} | "
+            f"optional_stats={support_availability} | signals={len(signals)}",
             flush=True,
         )
         return signals
