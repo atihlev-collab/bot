@@ -232,6 +232,10 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
         "corner_pressure": 0.0,
         "home_deltas": {},
         "away_deltas": {},
+        "home_dangerous_valid": False,
+        "away_dangerous_valid": False,
+        "home_xg_valid": False,
+        "away_xg_valid": False,
         "home_attack_index": 0.0,
         "away_attack_index": 0.0,
         "last5_ready": False,
@@ -310,6 +314,25 @@ def evaluate_match_dynamics(fixture_id, minute, stats, home_goals=0, away_goals=
 
     if not baseline:
         return result
+
+    # Optional provider stats are usable only when present now and at the
+    # selected 15-minute baseline. A missing field must never masquerade as 0.
+    result["home_dangerous_valid"] = (
+        (stats.get("home") or {}).get("dangerous attacks") is not None
+        and bool(baseline[27])
+    )
+    result["away_dangerous_valid"] = (
+        (stats.get("away") or {}).get("dangerous attacks") is not None
+        and bool(baseline[28])
+    )
+    result["home_xg_valid"] = (
+        (stats.get("home") or {}).get("expected goals") is not None
+        and bool(baseline[29])
+    )
+    result["away_xg_valid"] = (
+        (stats.get("away") or {}).get("expected goals") is not None
+        and bool(baseline[30])
+    )
 
     age = max(1.0, now - float(baseline[0]))
     if age < MIN_DYNAMICS_AGE_SECONDS:
