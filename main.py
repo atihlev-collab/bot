@@ -1319,12 +1319,14 @@ def calculate_card_pressure(
 def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
                                home_stats, away_stats):
     """
-    Detect a newly observed red card, then check every LIVE scan whether the
-    team with the numerical advantage has sustained attacking pressure over
-    the immediately preceding five minutes. Red-card timing is the first
-    scan that observes the cumulative red-card counter increase.
+    After a red card, check every LIVE scan (60 seconds) whether the team
+    with the extra player has attacked in at least three of the last five
+    one-minute intervals. Signals are allowed only through minute 80.
     """
     try:
+        if int(minute or 0) > 80:
+            return None
+
         def _has_stat(team_stats, name):
             wanted = name.strip().lower().replace("_", " ")
             return any(
@@ -1383,8 +1385,6 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
         previous = cur.fetchone()
 
         if previous is None:
-            # If the bot starts or encounters a fixture after the card, begin
-            # monitoring from this first observation instead of losing it.
             advantaged_side = (
                 "away" if home_red > away_red
                 else "home" if away_red > home_red
@@ -1408,7 +1408,7 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
                 ))
                 print(
                     f"RED CARD WATCH INITIALIZED | fixture={fixture_id} | "
-                    f"advantage={advantaged_side} | detected_at_first_scan",
+                    f"advantage={advantaged_side} | waiting_for_5m_attacks",
                     flush=True,
                 )
             conn.commit()
@@ -1436,7 +1436,7 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
             print(
                 f"RED CARD DETECTED | fixture={fixture_id} | "
                 f"home_red={home_red} | away_red={away_red} | "
-                f"advantage={advantaged_side}",
+                f"advantage={advantaged_side} | monitoring_until_80",
                 flush=True,
             )
         else:
@@ -1458,9 +1458,6 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
 
         advantaged_side, detected_at, sent = watch
 
-        # Save a cumulative-stat snapshot on every minute, including the
-        # first observation of the red card, so a true five-minute baseline
-        # exists when the rolling window becomes ready.
         cur.execute("""
             INSERT OR IGNORE INTO red_card_advantage_samples
                 (fixture_id, captured_at, home_danger, away_danger,
@@ -1471,72 +1468,85 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
             home_shots, away_shots, home_xg, away_xg,
         ))
 
-        if now - float(detected_at) < 300:
+        elapsed = now - float(detected_at)
+        if elapsed < 300:
             conn.commit()
             conn.close()
-            return None
-
-        cur.execute("""
-            SELECT home_danger, away_danger, home_shots, away_shots,
-                   home_xg, away_xg
-            FROM red_card_advantage_samples
-            WHERE fixture_id=? AND captured_at<=? AND captured_at>=?
-            ORDER BY ABS(captured_at-?) ASC LIMIT 1
-        """, (fixture_id, now - 300, float(detected_at), now - 300))
-        baseline = cur.fetchone()
-        conn.commit()
-        conn.close()
-
-        if not baseline:
-            return None
-
-        if advantaged_side == "home":
-            dangerous_delta = max(0.0, home_danger - float(baseline[0]))
-            shots_delta = max(0.0, home_shots - float(baseline[2]))
-            xg_delta = max(0.0, home_xg - float(baseline[4]))
-            market = "🎯 NEXT GOAL HOME"
-            attacking_team = home_team
-        else:
-            dangerous_delta = max(0.0, away_danger - float(baseline[1]))
-            shots_delta = max(0.0, away_shots - float(baseline[3]))
-            xg_delta = max(0.0, away_xg - float(baseline[5]))
-            market = "🎯 NEXT GOAL AWAY"
-            attacking_team = away_team
-
-        # Red-card pressure rule (rolling five minutes):
-        # Do not make Dangerous Attacks mandatory because this API field is
-        # missing/inconsistent in some competitions. Strong shot volume or
-        # xG growth can independently confirm sustained pressure.
-        pressure_score = (
-            dangerous_delta * 0.75
-            + shots_delta * 3.0
-            + xg_delta * 25.0
-        )
-        pressure_evidence = (
-            dangerous_delta >= 5.0
-            or shots_delta >= 2.0
-            or xg_delta >= 0.12
-        )
-        if not pressure_evidence or pressure_score < 8.0:
             print(
                 f"RED CARD WATCH | fixture={fixture_id} | "
-                f"side={advantaged_side} | 5m_dangerous={dangerous_delta:.1f} | "
-                f"5m_shots={shots_delta:.1f} | 5m_xg={xg_delta:.2f} | "
-                f"pressure={pressure_score:.1f} | waiting",
+                f"side={advantaged_side} | elapsed={elapsed:.0f}s | "
+                f"waiting_for_full_5m",
                 flush=True,
             )
             return None
 
-        rule_score = round(min(
-            90.0,
-            86.0
-            + min(1.5, max(0.0, dangerous_delta - 5.0) * 0.15)
-            + min(1.5, max(0.0, pressure_score - 8.0) * 0.08)
-        ), 1)
+        # Use the last five minutes of one-minute snapshots. We require
+        # attacking activity in at least 3 of the 5 intervals, not a single
+        # isolated burst. Dangerous attacks are primary; shots/xG also count
+        # so competitions with incomplete dangerous-attack feeds still work.
+        cur.execute("""
+            SELECT captured_at, home_danger, away_danger,
+                   home_shots, away_shots, home_xg, away_xg
+            FROM red_card_advantage_samples
+            WHERE fixture_id=? AND captured_at>=? AND captured_at<=?
+            ORDER BY captured_at DESC LIMIT 6
+        """, (fixture_id, now - 360, now))
+        rows = list(reversed(cur.fetchall()))
+        conn.commit()
+        conn.close()
+
+        if len(rows) < 6 or (float(rows[-1][0]) - float(rows[0][0])) < 240:
+            print(
+                f"RED CARD WATCH HOLD | fixture={fixture_id} | "
+                f"reason=not_enough_1m_samples | samples={len(rows)}",
+                flush=True,
+            )
+            return None
+
+        if advantaged_side == "home":
+            dangerous_idx, shots_idx, xg_idx = 1, 3, 5
+            market = "🎯 NEXT GOAL HOME"
+            attacking_team = home_team
+        else:
+            dangerous_idx, shots_idx, xg_idx = 2, 4, 6
+            market = "🎯 NEXT GOAL AWAY"
+            attacking_team = away_team
+
+        active_intervals = 0
+        interval_details = []
+        for previous_row, current_row in zip(rows[-6:-1], rows[-5:]):
+            dangerous_delta = max(
+                0.0, float(current_row[dangerous_idx]) - float(previous_row[dangerous_idx])
+            )
+            shots_delta = max(
+                0.0, float(current_row[shots_idx]) - float(previous_row[shots_idx])
+            )
+            xg_delta = max(
+                0.0, float(current_row[xg_idx]) - float(previous_row[xg_idx])
+            )
+            active = dangerous_delta >= 1.0 or shots_delta >= 1.0 or xg_delta >= 0.03
+            if active:
+                active_intervals += 1
+            interval_details.append(
+                f"D{dangerous_delta:.0f}/S{shots_delta:.0f}/xG{xg_delta:.2f}"
+            )
+
         print(
-            f"RED CARD NEXT GOAL CANDIDATE | fixture={fixture_id} | "
-            f"team={attacking_team} | 5m_dangerous={dangerous_delta:.1f} | "
-            f"pressure={pressure_score:.1f} | score={rule_score}",
+            f"RED CARD 5M CHECK | fixture={fixture_id} | team={attacking_team} | "
+            f"active_minutes={active_intervals}/5 | "
+            f"intervals={','.join(interval_details)} | minute={minute}",
+            flush=True,
+        )
+
+        if active_intervals < 3:
+            return None
+
+        # Fixed 86/90 rule score meets the existing final LIVE quality gate.
+        rule_score = 86.0
+        print(
+            f"RED CARD NEXT GOAL SIGNAL READY | fixture={fixture_id} | "
+            f"team={attacking_team} | active_minutes={active_intervals}/5 | "
+            f"score={rule_score} | minute={minute}",
             flush=True,
         )
         return (market, rule_score, minute, rule_score, "RED_CARD_ADVANTAGE")
