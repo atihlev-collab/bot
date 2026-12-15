@@ -1746,14 +1746,14 @@ def analyze_live_match(fixture):
                     or h5["dangerous"] >= 6
                     or h5["corners"] >= 1
                 )
-                and home_pressure_5 >= away_pressure_5 + 6
-                and home_pressure_5 >= 12
+                and home_pressure_5 >= away_pressure_5 + 8
+                and home_pressure_5 >= 14
             )
             if (
-                h["shots"] >= 6
-                and h["shots_on"] >= 3
-                and home_pressure >= 50
-                and home_pressure >= away_pressure + 22
+                h["shots"] >= 7
+                and h["shots_on"] >= 4
+                and home_pressure >= 56
+                and home_pressure >= away_pressure + 26
                 and home_support >= 4
                 and home_fresh_support
                 and not (goal_diff >= 3 and (home_pressure < 55 or home_pressure < away_pressure + 15))
@@ -1774,14 +1774,14 @@ def analyze_live_match(fixture):
                     or a5["dangerous"] >= 6
                     or a5["corners"] >= 1
                 )
-                and away_pressure_5 >= home_pressure_5 + 6
-                and away_pressure_5 >= 12
+                and away_pressure_5 >= home_pressure_5 + 8
+                and away_pressure_5 >= 14
             )
             if (
-                a["shots"] >= 6
-                and a["shots_on"] >= 3
-                and away_pressure >= 50
-                and away_pressure >= home_pressure + 22
+                a["shots"] >= 7
+                and a["shots_on"] >= 4
+                and away_pressure >= 56
+                and away_pressure >= home_pressure + 26
                 and away_support >= 4
                 and away_fresh_support
                 and not (goal_diff >= 3 and (away_pressure < 55 or away_pressure < home_pressure + 15))
@@ -1889,17 +1889,17 @@ def analyze_live_match(fixture):
         # continued attacking pressure; do not demand four simultaneous totals.
         if 73 <= minute <= 78 and goal_diff <= 2:
             if (
-                combined["corners"] >= 4
+                combined["corners"] >= 5
                 and combined5["corners"] >= 2
-                and combined["shots"] >= 6
-                and (combined["dangerous"] >= 13 or combined["shots_on"] >= 3)
-                and total_pressure >= 38
+                and combined["shots"] >= 7
+                and (combined["dangerous"] >= 15 or combined["shots_on"] >= 4)
+                and total_pressure >= 44
             ):
                 if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.5) + min(3, total_pressure * 0.04)
                     _add("🚩 OVER 1.5 NEXT CORNERS", p)
 
-        # 8) UNDER 0.5 REMAINING GOALS — keep a strict cooling requirement.
+        # 8) UNDER 0.5 REMAINING GOALS — require full-window AND last-five-minute cooling.
         if 70 <= minute <= 80:
             if (
                 combined["shots"] <= 1
@@ -1907,6 +1907,11 @@ def analyze_live_match(fixture):
                 and combined["dangerous"] <= 7
                 and combined["xg"] <= 0.07
                 and combined["corners"] <= 1
+                and combined5["shots"] == 0
+                and combined5["shots_on"] == 0
+                and combined5["dangerous"] <= 2
+                and combined5["xg"] <= 0.03
+                and combined5["corners"] == 0
                 and not score_changed
                 and dynamics.get("cooling") is True
             ):
@@ -1930,9 +1935,15 @@ def analyze_live_match(fixture):
                 )
             )
             if (
-                combined["shots"] >= 5
-                and combined["shots_on"] >= 2
-                and late_support >= 3
+                combined["shots"] >= 6
+                and combined["shots_on"] >= 3
+                and late_support >= 4
+                and combined5["shots"] >= 3
+                and (
+                    combined5["shots_on"] >= 1
+                    or combined5["corners"] >= 1
+                    or combined5["dangerous"] >= 8
+                )
                 and recent_late_threat
             ):
                 p = 81 + min(5, total_pressure * 0.05) + min(3, combined["shots_on"] * 1.0)
