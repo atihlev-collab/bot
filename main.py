@@ -1828,8 +1828,9 @@ def analyze_live_match(fixture):
                 p = 81 + min(5, total_pressure * 0.07) + min(3, combined["shots_on"] * 0.8)
                 _add("⚽ OVER 0.5 FIRST HALF GOALS (GOAL BEFORE HALF-TIME)", p)
 
-        # 3) UNDER 0.5 FIRST-HALF GOALS — intentionally conservative:
-        # both teams must be quiet across the complete rolling window.
+        # 3) UNDER 0.5 FIRST-HALF GOALS — slightly tighter:
+        # keep the existing quiet 15m profile and require the latest 5m
+        # to confirm that shots and dangerous attacks have also cooled.
         if 29 <= minute <= 36 and not red_in_window:
             if (
                 combined["shots"] <= 1
@@ -1837,6 +1838,9 @@ def analyze_live_match(fixture):
                 and combined["dangerous"] <= 7
                 and combined["xg"] <= 0.07
                 and combined["corners"] <= 1
+                and combined5["shots"] == 0
+                and combined5["shots_on"] == 0
+                and combined5["dangerous"] <= 2
                 and not score_changed
                 and dynamics.get("cooling") is True
             ):
