@@ -1745,6 +1745,11 @@ def analyze_live_match(fixture):
             return bool(applicable) and all(applicable)
 
         support_availability = {
+            "home_dangerous": bool(dynamics.get("home_dangerous_valid")),
+            "away_dangerous": bool(dynamics.get("away_dangerous_valid")),
+            "home_xg": bool(dynamics.get("home_xg_valid")),
+            "away_xg": bool(dynamics.get("away_xg_valid")),
+            # Combined indicators are usable only when both teams reported them.
             "dangerous": bool(dynamics.get("home_dangerous_valid")) and bool(dynamics.get("away_dangerous_valid")),
             "xg": bool(dynamics.get("home_xg_valid")) and bool(dynamics.get("away_xg_valid")),
         }
@@ -1791,7 +1796,7 @@ def analyze_live_match(fixture):
             home_support_ok = _support_pass(
                 (h["shots_on"] >= 1, h["xg"] >= 0.08,
                  h["corners"] >= 1, h["dangerous"] >= 8),
-                (True, support_availability["xg"], True, support_availability["dangerous"]),
+                (True, support_availability["home_xg"], True, support_availability["home_dangerous"]),
             )
             home_fresh_support = (
                 h5["shots"] >= 3
@@ -1818,7 +1823,7 @@ def analyze_live_match(fixture):
             away_support_ok = _support_pass(
                 (a["shots_on"] >= 1, a["xg"] >= 0.08,
                  a["corners"] >= 1, a["dangerous"] >= 8),
-                (True, support_availability["xg"], True, support_availability["dangerous"]),
+                (True, support_availability["away_xg"], True, support_availability["away_dangerous"]),
             )
             away_fresh_support = (
                 a5["shots"] >= 3
