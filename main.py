@@ -1606,17 +1606,13 @@ def analyze_live_match(fixture):
         league_name = fixture["league"].get("name", "")
         check_text = f"{country} {league_name} {home_team} {away_team}".lower()
         blocked_live = [
-            "reserve", "reserves", "women", "woman", "female", "ladies",
-            "femenina", "feminine", "feminin", "femminile", "frauen",
-            "damen", "feminino", "u17", "u18", "u19", "u20", "u21",
+            "reserve", "reserves", "u17", "u18", "u19", "u20", "u21",
             "u22", "u23", "russia", "belarus",
         ]
         if country in ("Russia", "Belarus") or any(x in check_text for x in blocked_live):
             return []
-        if home_team.strip().lower().endswith((" w", " women", " ladies")):
-            return []
-        if away_team.strip().lower().endswith((" w", " women", " ladies")):
-            return []
+        # Women's fixtures are temporarily allowed for today's LIVE test.
+        # Keep all other live competition exclusions unchanged.
 
         stats = get_statistics(fixture_id)
         if not isinstance(stats, list) or len(stats) < 2:
