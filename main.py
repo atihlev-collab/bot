@@ -2,6 +2,7 @@
 # MAIN V3
 # CLEAN BETTING SYSTEM
 # =========================================================
+
 import requests
 import sqlite3
 import asyncio
@@ -891,36 +892,6 @@ def extract(team, stat_name):
     return 0
 
 
-def extract_optional(team, stat_name):
-    """Return None when an optional provider statistic is absent or null."""
-    aliases = {
-        "expected goals": {"expected goals", "expected_goals", "expected goals (xg)", "xg"},
-        "dangerous attacks": {"dangerous attacks", "dangerous attack"},
-    }
-
-    def normalize(value):
-        return " ".join(
-            str(value or "").strip().lower().replace("_", " ").split()
-        )
-
-    wanted = normalize(stat_name)
-    accepted = aliases.get(wanted, {wanted})
-    try:
-        for stat in team.get("statistics", []):
-            if normalize(stat.get("type")) not in accepted:
-                continue
-            value = stat.get("value")
-            if value is None or value == "":
-                return None
-            if isinstance(value, str):
-                value = value.replace("%", "").strip()
-            number = float(value)
-            return int(number) if number.is_integer() else number
-    except (TypeError, ValueError, AttributeError):
-        pass
-    return None
-
-
 # =========================================================
 # PRESSURE ENGINE
 # =========================================================
@@ -1349,30 +1320,12 @@ def calculate_card_pressure(
 def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
                                home_stats, away_stats):
     """
-    After a red card, check every LIVE scan (60 seconds) whether the team
-    with the extra player has attacked in at least three of the last five
-    one-minute intervals. Signals are allowed only through minute 80.
+    Detect a newly observed red card, then check every LIVE scan whether the
+    team with the numerical advantage has sustained attacking pressure over
+    the immediately preceding five minutes. Red-card timing is the first
+    scan that observes the cumulative red-card counter increase.
     """
     try:
-        if int(minute or 0) > 80:
-            return None
-
-        def _has_stat(team_stats, name):
-            wanted = name.strip().lower().replace("_", " ")
-            return any(
-                str(item.get("type") or "").strip().lower().replace("_", " ") == wanted
-                and item.get("value") not in (None, "")
-                for item in (team_stats or {}).get("statistics", [])
-                if isinstance(item, dict)
-            )
-
-        if not _has_stat(home_stats, "Red Cards") or not _has_stat(away_stats, "Red Cards"):
-            print(
-                f"RED CARD WATCH HOLD | fixture={fixture_id} | reason=red_card_stats_unavailable",
-                flush=True,
-            )
-            return None
-
         home_red = int(extract(home_stats, "Red Cards") or 0)
         away_red = int(extract(away_stats, "Red Cards") or 0)
         home_danger = float(extract(home_stats, "Dangerous Attacks") or 0)
@@ -1415,6 +1368,8 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
         previous = cur.fetchone()
 
         if previous is None:
+            # If the bot starts or encounters a fixture after the card, begin
+            # monitoring from this first observation instead of losing it.
             advantaged_side = (
                 "away" if home_red > away_red
                 else "home" if away_red > home_red
@@ -1438,7 +1393,7 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
                 ))
                 print(
                     f"RED CARD WATCH INITIALIZED | fixture={fixture_id} | "
-                    f"advantage={advantaged_side} | waiting_for_5m_attacks",
+                    f"advantage={advantaged_side} | detected_at_first_scan",
                     flush=True,
                 )
             conn.commit()
@@ -1466,7 +1421,7 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
             print(
                 f"RED CARD DETECTED | fixture={fixture_id} | "
                 f"home_red={home_red} | away_red={away_red} | "
-                f"advantage={advantaged_side} | monitoring_until_80",
+                f"advantage={advantaged_side}",
                 flush=True,
             )
         else:
@@ -1488,6 +1443,9 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
 
         advantaged_side, detected_at, sent = watch
 
+        # Save a cumulative-stat snapshot on every minute, including the
+        # first observation of the red card, so a true five-minute baseline
+        # exists when the rolling window becomes ready.
         cur.execute("""
             INSERT OR IGNORE INTO red_card_advantage_samples
                 (fixture_id, captured_at, home_danger, away_danger,
@@ -1498,85 +1456,72 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
             home_shots, away_shots, home_xg, away_xg,
         ))
 
-        elapsed = now - float(detected_at)
-        if elapsed < 300:
+        if now - float(detected_at) < 300:
             conn.commit()
             conn.close()
-            print(
-                f"RED CARD WATCH | fixture={fixture_id} | "
-                f"side={advantaged_side} | elapsed={elapsed:.0f}s | "
-                f"waiting_for_full_5m",
-                flush=True,
-            )
             return None
 
-        # Use the last five minutes of one-minute snapshots. We require
-        # attacking activity in at least 3 of the 5 intervals, not a single
-        # isolated burst. Dangerous attacks are primary; shots/xG also count
-        # so competitions with incomplete dangerous-attack feeds still work.
         cur.execute("""
-            SELECT captured_at, home_danger, away_danger,
-                   home_shots, away_shots, home_xg, away_xg
+            SELECT home_danger, away_danger, home_shots, away_shots,
+                   home_xg, away_xg
             FROM red_card_advantage_samples
-            WHERE fixture_id=? AND captured_at>=? AND captured_at<=?
-            ORDER BY captured_at DESC LIMIT 6
-        """, (fixture_id, now - 360, now))
-        rows = list(reversed(cur.fetchall()))
+            WHERE fixture_id=? AND captured_at<=? AND captured_at>=?
+            ORDER BY ABS(captured_at-?) ASC LIMIT 1
+        """, (fixture_id, now - 300, float(detected_at), now - 300))
+        baseline = cur.fetchone()
         conn.commit()
         conn.close()
 
-        if len(rows) < 6 or (float(rows[-1][0]) - float(rows[0][0])) < 240:
+        if not baseline:
+            return None
+
+        if advantaged_side == "home":
+            dangerous_delta = max(0.0, home_danger - float(baseline[0]))
+            shots_delta = max(0.0, home_shots - float(baseline[2]))
+            xg_delta = max(0.0, home_xg - float(baseline[4]))
+            market = "🎯 NEXT GOAL HOME"
+            attacking_team = home_team
+        else:
+            dangerous_delta = max(0.0, away_danger - float(baseline[1]))
+            shots_delta = max(0.0, away_shots - float(baseline[3]))
+            xg_delta = max(0.0, away_xg - float(baseline[5]))
+            market = "🎯 NEXT GOAL AWAY"
+            attacking_team = away_team
+
+        # Red-card pressure rule (rolling five minutes):
+        # Do not make Dangerous Attacks mandatory because this API field is
+        # missing/inconsistent in some competitions. Strong shot volume or
+        # xG growth can independently confirm sustained pressure.
+        pressure_score = (
+            dangerous_delta * 0.75
+            + shots_delta * 3.0
+            + xg_delta * 25.0
+        )
+        pressure_evidence = (
+            dangerous_delta >= 5.0
+            or shots_delta >= 2.0
+            or xg_delta >= 0.12
+        )
+        if not pressure_evidence or pressure_score < 8.0:
             print(
-                f"RED CARD WATCH HOLD | fixture={fixture_id} | "
-                f"reason=not_enough_1m_samples | samples={len(rows)}",
+                f"RED CARD WATCH | fixture={fixture_id} | "
+                f"side={advantaged_side} | 5m_dangerous={dangerous_delta:.1f} | "
+                f"5m_shots={shots_delta:.1f} | 5m_xg={xg_delta:.2f} | "
+                f"pressure={pressure_score:.1f} | waiting",
                 flush=True,
             )
             return None
 
-        if advantaged_side == "home":
-            dangerous_idx, shots_idx, xg_idx = 1, 3, 5
-            market = "🎯 NEXT GOAL HOME"
-            attacking_team = home_team
-        else:
-            dangerous_idx, shots_idx, xg_idx = 2, 4, 6
-            market = "🎯 NEXT GOAL AWAY"
-            attacking_team = away_team
-
-        active_intervals = 0
-        interval_details = []
-        for previous_row, current_row in zip(rows[-6:-1], rows[-5:]):
-            dangerous_delta = max(
-                0.0, float(current_row[dangerous_idx]) - float(previous_row[dangerous_idx])
-            )
-            shots_delta = max(
-                0.0, float(current_row[shots_idx]) - float(previous_row[shots_idx])
-            )
-            xg_delta = max(
-                0.0, float(current_row[xg_idx]) - float(previous_row[xg_idx])
-            )
-            active = dangerous_delta >= 1.0 or shots_delta >= 1.0 or xg_delta >= 0.03
-            if active:
-                active_intervals += 1
-            interval_details.append(
-                f"D{dangerous_delta:.0f}/S{shots_delta:.0f}/xG{xg_delta:.2f}"
-            )
-
+        rule_score = round(min(
+            90.0,
+            86.0
+            + min(1.5, max(0.0, dangerous_delta - 5.0) * 0.15)
+            + min(1.5, max(0.0, pressure_score - 8.0) * 0.08)
+        ), 1)
         print(
-            f"RED CARD 5M CHECK | fixture={fixture_id} | team={attacking_team} | "
-            f"active_minutes={active_intervals}/5 | "
-            f"intervals={','.join(interval_details)} | minute={minute}",
-            flush=True,
-        )
-
-        if active_intervals < 3:
-            return None
-
-        # Fixed 86/90 rule score meets the existing final LIVE quality gate.
-        rule_score = 86.0
-        print(
-            f"RED CARD NEXT GOAL SIGNAL READY | fixture={fixture_id} | "
-            f"team={attacking_team} | active_minutes={active_intervals}/5 | "
-            f"score={rule_score} | minute={minute}",
+            f"RED CARD NEXT GOAL CANDIDATE | fixture={fixture_id} | "
+            f"team={attacking_team} | 5m_dangerous={dangerous_delta:.1f} | "
+            f"pressure={pressure_score:.1f} | score={rule_score}",
             flush=True,
         )
         return (market, rule_score, minute, rule_score, "RED_CARD_ADVANTAGE")
@@ -1599,7 +1544,6 @@ def analyze_live_match(fixture):
     try:
         fixture_id = int(fixture["fixture"]["id"])
         minute = int(fixture["fixture"]["status"].get("elapsed") or 0)
-
         home_team = fixture["teams"]["home"]["name"]
         away_team = fixture["teams"]["away"]["name"]
         country = fixture["league"].get("country", "")
@@ -1611,29 +1555,27 @@ def analyze_live_match(fixture):
         ]
         if country in ("Russia", "Belarus") or any(x in check_text for x in blocked_live):
             return []
-        # Women's fixtures are temporarily allowed for today's LIVE test.
-        # Keep all other live competition exclusions unchanged.
 
         stats = get_statistics(fixture_id)
         if not isinstance(stats, list) or len(stats) < 2:
             return []
         home_stats, away_stats = stats[0], stats[1]
 
-        # Dedicated red-card advantage monitor: evaluate a rolling five-minute
-        # attacking window on every 60-second LIVE scan after a red card.
+        # Dedicated red-card advantage monitor runs before ordinary LIVE gates.
         red_card_signal = monitor_red_card_advantage(
             fixture_id, minute, home_team, away_team, home_stats, away_stats
         )
         if minute < 20 or minute > 90:
             return [red_card_signal] if red_card_signal else []
+
         home_score = fixture["goals"].get("home") or 0
         away_score = fixture["goals"].get("away") or 0
         goal_diff = abs(home_score - away_score)
 
         def _stat_present(team_stats, name):
-            wanted = name.strip().lower().replace("_", " ")
+            wanted = name.strip().lower()
             return any(
-                str(item.get("type") or "").strip().lower().replace("_", " ") == wanted
+                str(item.get("type") or "").strip().lower() == wanted
                 and item.get("value") not in (None, "")
                 for item in (team_stats or {}).get("statistics", [])
                 if isinstance(item, dict)
@@ -1659,8 +1601,8 @@ def analyze_live_match(fixture):
             "home": {
                 "total shots": extract(home_stats, "Total Shots"),
                 "shots on goal": extract(home_stats, "Shots on Goal"),
-                "dangerous attacks": extract_optional(home_stats, "Dangerous Attacks"),
-                "expected goals": extract_optional(home_stats, "Expected Goals"),
+                "dangerous attacks": extract(home_stats, "Dangerous Attacks"),
+                "expected goals": extract(home_stats, "Expected Goals"),
                 "corner kicks": extract(home_stats, "Corner Kicks"),
                 "fouls": extract(home_stats, "Fouls"),
                 "yellow cards": extract(home_stats, "Yellow Cards"),
@@ -1669,8 +1611,8 @@ def analyze_live_match(fixture):
             "away": {
                 "total shots": extract(away_stats, "Total Shots"),
                 "shots on goal": extract(away_stats, "Shots on Goal"),
-                "dangerous attacks": extract_optional(away_stats, "Dangerous Attacks"),
-                "expected goals": extract_optional(away_stats, "Expected Goals"),
+                "dangerous attacks": extract(away_stats, "Dangerous Attacks"),
+                "expected goals": extract(away_stats, "Expected Goals"),
                 "corner kicks": extract(away_stats, "Corner Kicks"),
                 "fouls": extract(away_stats, "Fouls"),
                 "yellow cards": extract(away_stats, "Yellow Cards"),
@@ -1686,15 +1628,13 @@ def analyze_live_match(fixture):
 
         window_minutes = float(dynamics.get("window_minutes") or 0.0)
         last5_window = float(dynamics.get("last5_window_minutes") or 0.0)
-        # Accept normal scan/provider timing jitter. The dynamics module
-        # selects the closest valid baseline inside these broader bounds.
         if (
             dynamics.get("ready") is not True
-            or window_minutes < 10.0
-            or window_minutes > 20.0
+            or window_minutes < 14.5
+            or window_minutes > 15.5
             or dynamics.get("last5_ready") is not True
-            or last5_window < 2.5
-            or last5_window > 8.0
+            or last5_window < 4.5
+            or last5_window > 5.5
         ):
             print(
                 f"LIVE HOLD | fixture={fixture_id} | minute={minute} | "
@@ -1709,7 +1649,7 @@ def analyze_live_match(fixture):
         required = ("shots", "shots_on", "dangerous", "xg", "corners", "fouls", "yellow", "red")
         if any(key not in home or key not in away for key in required):
             print(f"LIVE HOLD | fixture={fixture_id} | reason=missing rolling deltas", flush=True)
-            return []
+            return [red_card_signal] if red_card_signal else []
 
         def _v(side, key):
             try:
@@ -1725,30 +1665,10 @@ def analyze_live_match(fixture):
         last5_away = dynamics.get("last5_away_deltas") or {}
         if any(key not in last5_home or key not in last5_away for key in required):
             print(f"LIVE HOLD | fixture={fixture_id} | reason=missing last5 confirmation", flush=True)
-            return []
+            return [red_card_signal] if red_card_signal else []
         h5 = {key: _v(last5_home, key) for key in required}
         a5 = {key: _v(last5_away, key) for key in required}
         combined5 = {key: h5[key] + a5[key] for key in required}
-
-        def _support_pass(conditions, availability):
-            # Keep every available support condition; ignore only provider fields
-            # confirmed absent from either current stats or the 15m baseline.
-            applicable = [
-                bool(condition)
-                for condition, is_available in zip(conditions, availability)
-                if is_available
-            ]
-            return bool(applicable) and all(applicable)
-
-        support_availability = {
-            "home_dangerous": bool(dynamics.get("home_dangerous_valid")),
-            "away_dangerous": bool(dynamics.get("away_dangerous_valid")),
-            "home_xg": bool(dynamics.get("home_xg_valid")),
-            "away_xg": bool(dynamics.get("away_xg_valid")),
-            # Combined indicators are usable only when both teams reported them.
-            "dangerous": bool(dynamics.get("home_dangerous_valid")) and bool(dynamics.get("away_dangerous_valid")),
-            "xg": bool(dynamics.get("home_xg_valid")) and bool(dynamics.get("away_xg_valid")),
-        }
 
         def _pressure(values):
             # Pressure is built only from events accumulated in the rolling fifteen-minute window.
@@ -1789,54 +1709,56 @@ def analyze_live_match(fixture):
         # 1) NEXT GOAL HOME / AWAY — require sustained directional pressure
         # over 15 minutes AND fresh attacking evidence in the last five.
         if 25 <= minute <= 78 and goal_activity_ok:
-            home_support_ok = _support_pass(
-                (h["shots_on"] >= 1, h["xg"] >= 0.08,
-                 h["corners"] >= 1, h["dangerous"] >= 8),
-                (True, support_availability["home_xg"], True, support_availability["home_dangerous"]),
-            )
+            home_support = sum((
+                h["shots_on"] >= 1,
+                h["xg"] >= 0.08,
+                h["corners"] >= 1,
+                h["dangerous"] >= 8,
+            ))
             home_fresh_support = (
-                h5["shots"] >= 3
+                h5["shots"] >= 2
                 and (
                     h5["shots_on"] >= 1
-                    or h5["dangerous"] >= 6
+                    or h5["dangerous"] >= 5
                     or h5["corners"] >= 1
                 )
-                and home_pressure_5 >= away_pressure_5 + 8
-                and home_pressure_5 >= 14
+                and home_pressure_5 >= away_pressure_5 + 4
+                and home_pressure_5 >= 10
             )
             if (
-                h["shots"] >= 7
-                and h["shots_on"] >= 4
-                and home_pressure >= 56
-                and home_pressure >= away_pressure + 26
-                and home_support_ok
+                h["shots"] >= 5
+                and h["shots_on"] >= 2
+                and home_pressure >= 45
+                and home_pressure >= away_pressure + 18
+                and home_support >= 3
                 and home_fresh_support
                 and not (goal_diff >= 3 and (home_pressure < 55 or home_pressure < away_pressure + 15))
             ):
                 p = 81 + min(5, max(0, home_pressure - 36) * 0.08) + min(3, h["shots_on"] * 1.2) + min(1, max(0, home_pressure - away_pressure - 12) * 0.04)
                 _add("🎯 NEXT GOAL HOME", p)
 
-            away_support_ok = _support_pass(
-                (a["shots_on"] >= 1, a["xg"] >= 0.08,
-                 a["corners"] >= 1, a["dangerous"] >= 8),
-                (True, support_availability["away_xg"], True, support_availability["away_dangerous"]),
-            )
+            away_support = sum((
+                a["shots_on"] >= 1,
+                a["xg"] >= 0.08,
+                a["corners"] >= 1,
+                a["dangerous"] >= 8,
+            ))
             away_fresh_support = (
-                a5["shots"] >= 3
+                a5["shots"] >= 2
                 and (
                     a5["shots_on"] >= 1
-                    or a5["dangerous"] >= 6
+                    or a5["dangerous"] >= 5
                     or a5["corners"] >= 1
                 )
-                and away_pressure_5 >= home_pressure_5 + 8
-                and away_pressure_5 >= 14
+                and away_pressure_5 >= home_pressure_5 + 4
+                and away_pressure_5 >= 10
             )
             if (
-                a["shots"] >= 7
-                and a["shots_on"] >= 4
-                and away_pressure >= 56
-                and away_pressure >= home_pressure + 26
-                and away_support_ok
+                a["shots"] >= 5
+                and a["shots_on"] >= 2
+                and away_pressure >= 45
+                and away_pressure >= home_pressure + 18
+                and away_support >= 3
                 and away_fresh_support
                 and not (goal_diff >= 3 and (away_pressure < 55 or away_pressure < home_pressure + 15))
             ):
@@ -1847,11 +1769,12 @@ def analyze_live_match(fixture):
         # results: require stronger total pressure AND a fresh last-five-minute
         # goal threat, not just older activity inside the 15m window.
         if 20 <= minute <= 40 and goal_activity_ok and not red_in_window:
-            first_half_support_ok = _support_pass(
-                (combined["dangerous"] >= 12, combined["xg"] >= 0.22,
-                 combined["corners"] >= 3, best_pressure >= 32),
-                (support_availability["dangerous"], support_availability["xg"], True, True),
-            )
+            first_half_support = sum((
+                combined["dangerous"] >= 12,
+                combined["xg"] >= 0.22,
+                combined["corners"] >= 3,
+                best_pressure >= 32,
+            ))
             recent_goal_threat = (
                 combined5["shots"] >= 2
                 and (
@@ -1864,16 +1787,15 @@ def analyze_live_match(fixture):
                 combined["shots"] >= 7
                 and combined["shots_on"] >= 3
                 and total_pressure >= 55
-                and first_half_support_ok
+                and first_half_support >= 4
                 and recent_goal_threat
                 and combined5["shots"] >= 2
             ):
                 p = 81 + min(5, total_pressure * 0.07) + min(3, combined["shots_on"] * 0.8)
                 _add("⚽ OVER 0.5 FIRST HALF GOALS (GOAL BEFORE HALF-TIME)", p)
 
-        # 3) UNDER 0.5 FIRST-HALF GOALS — slightly tighter:
-        # keep the existing quiet 15m profile and require the latest 5m
-        # to confirm that shots and dangerous attacks have also cooled.
+        # 3) UNDER 0.5 FIRST-HALF GOALS — intentionally conservative:
+        # both teams must be quiet across the complete rolling window.
         if 29 <= minute <= 36 and not red_in_window:
             if (
                 combined["shots"] <= 1
@@ -1881,9 +1803,6 @@ def analyze_live_match(fixture):
                 and combined["dangerous"] <= 7
                 and combined["xg"] <= 0.07
                 and combined["corners"] <= 1
-                and combined5["shots"] == 0
-                and combined5["shots_on"] == 0
-                and combined5["dangerous"] <= 2
                 and not score_changed
                 and dynamics.get("cooling") is True
             ):
@@ -1944,19 +1863,19 @@ def analyze_live_match(fixture):
 
         # 7) OVER 1.5 NEXT CORNERS — at least one recent corner plus
         # continued attacking pressure; do not demand four simultaneous totals.
-        if 73 <= minute <= 78 and goal_diff <= 2:
+        if 72 <= minute <= 78 and goal_diff <= 2:
             if (
-                combined["corners"] >= 5
-                and combined5["corners"] >= 2
-                and combined["shots"] >= 7
-                and (combined["dangerous"] >= 15 or combined["shots_on"] >= 4)
-                and total_pressure >= 44
+                combined["corners"] >= 3
+                and combined5["corners"] >= 1
+                and combined["shots"] >= 4
+                and (combined["dangerous"] >= 10 or combined["shots_on"] >= 2)
+                and total_pressure >= 32
             ):
                 if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.5) + min(3, total_pressure * 0.04)
                     _add("🚩 OVER 1.5 NEXT CORNERS", p)
 
-        # 8) UNDER 0.5 REMAINING GOALS — require full-window AND last-five-minute cooling.
+        # 8) UNDER 0.5 REMAINING GOALS — keep a strict cooling requirement.
         if 70 <= minute <= 80:
             if (
                 combined["shots"] <= 1
@@ -1964,11 +1883,6 @@ def analyze_live_match(fixture):
                 and combined["dangerous"] <= 7
                 and combined["xg"] <= 0.07
                 and combined["corners"] <= 1
-                and combined5["shots"] == 0
-                and combined5["shots_on"] == 0
-                and combined5["dangerous"] <= 2
-                and combined5["xg"] <= 0.03
-                and combined5["corners"] == 0
                 and not score_changed
                 and dynamics.get("cooling") is True
             ):
@@ -1977,11 +1891,12 @@ def analyze_live_match(fixture):
         # 9) LATE GOAL — require a fresh last-five-minute threat and
         # at least three independent supporting indicators.
         if 75 <= minute <= 85 and goal_activity_ok and not red_in_window and goal_diff <= 1:
-            late_support_ok = _support_pass(
-                (combined["dangerous"] >= 15, combined["xg"] >= 0.25,
-                 combined["corners"] >= 3, total_pressure >= 45),
-                (support_availability["dangerous"], support_availability["xg"], True, True),
-            )
+            late_support = sum((
+                combined["dangerous"] >= 15,
+                combined["xg"] >= 0.25,
+                combined["corners"] >= 3,
+                total_pressure >= 45,
+            ))
             recent_late_threat = (
                 combined5["shots"] >= 2
                 and (
@@ -1991,15 +1906,9 @@ def analyze_live_match(fixture):
                 )
             )
             if (
-                combined["shots"] >= 6
-                and combined["shots_on"] >= 3
-                and late_support_ok
-                and combined5["shots"] >= 3
-                and (
-                    combined5["shots_on"] >= 1
-                    or combined5["corners"] >= 1
-                    or combined5["dangerous"] >= 8
-                )
+                combined["shots"] >= 5
+                and combined["shots_on"] >= 2
+                and late_support >= 3
                 and recent_late_threat
             ):
                 p = 81 + min(5, total_pressure * 0.05) + min(3, combined["shots_on"] * 1.0)
@@ -2009,15 +1918,14 @@ def analyze_live_match(fixture):
             f"LIVE 15M | {home_team} vs {away_team} | minute={minute} | "
             f"window={window_minutes:.1f}m | H={h} | A={a} | "
             f"pressure={home_pressure:.1f}:{away_pressure:.1f} | "
-            f"score_changed={score_changed} | "
-            f"optional_stats={support_availability} | signals={len(signals)}",
+            f"score_changed={score_changed} | signals={len(signals)}",
             flush=True,
         )
         return signals
 
     except Exception as e:
         print("LIVE ANALYSIS ERROR:", repr(e), flush=True)
-        return []
+        return [red_card_signal] if red_card_signal else []
 
 
 def calculate_rest_fatigue(                                    
@@ -9960,9 +9868,9 @@ def live_loop():
             # The analyzer has already applied the market-specific fifteen-minute
             # gates. This is a final common quality floor, not a daily quota.
             if (
-                quality_score < 86.0
-                or probability < 86.0
-                or confidence < 86.0
+                quality_score < 82.0
+                or probability < 82.0
+                or confidence < 82.0
             ):
                 print(
                     "LIVE QUALITY REJECT:",
@@ -10106,7 +10014,6 @@ if __name__ == "__main__":
         flush=True,
     )
     init_database()
-
 
     live_worker = threading.Thread(
         target=_live_worker_loop,
