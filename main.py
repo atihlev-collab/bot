@@ -1326,6 +1326,10 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
     scan that observes the cumulative red-card counter increase.
     """
     try:
+        # Red-card advantage signals are only eligible through minute 80.
+        if int(minute or 0) > 80:
+            return None
+
         home_red = int(extract(home_stats, "Red Cards") or 0)
         away_red = int(extract(away_stats, "Red Cards") or 0)
         home_danger = float(extract(home_stats, "Dangerous Attacks") or 0)
