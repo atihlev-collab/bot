@@ -1498,11 +1498,11 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
             + xg_delta * 25.0
         )
         pressure_evidence = (
-            dangerous_delta >= 5.0
+            dangerous_delta >= 4.0
             or shots_delta >= 2.0
-            or xg_delta >= 0.12
+            or xg_delta >= 0.10
         )
-        if not pressure_evidence or pressure_score < 8.0:
+        if not pressure_evidence or pressure_score < 7.5:
             print(
                 f"RED CARD WATCH | fixture={fixture_id} | "
                 f"side={advantaged_side} | 5m_dangerous={dangerous_delta:.1f} | "
