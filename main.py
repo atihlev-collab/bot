@@ -1755,12 +1755,15 @@ def analyze_live_match(fixture):
             )
             if (
                 a["shots"] >= 6
-                and a["shots_on"] >= 2
-                and away_pressure >= 50
-                and away_pressure >= home_pressure + 22
+                and a["shots_on"] >= 3
+                and away_pressure >= 55
+                and away_pressure >= home_pressure + 28
                 and away_support >= 3
                 and away_fresh_support
-                and not (goal_diff >= 3 and (away_pressure < 55 or away_pressure < home_pressure + 15))
+                and a5["shots"] >= 2
+                and away_pressure_5 >= home_pressure_5 + 5
+                and away_pressure_5 >= 12
+                and not (goal_diff >= 3 and (away_pressure < 60 or away_pressure < home_pressure + 20))
             ):
                 p = 81 + min(5, max(0, away_pressure - 36) * 0.08) + min(3, a["shots_on"] * 1.2) + min(1, max(0, away_pressure - home_pressure - 12) * 0.04)
                 _add("🎯 NEXT GOAL AWAY", p)
@@ -1850,14 +1853,16 @@ def analyze_live_match(fixture):
                 best_pressure >= 36,
             ))
             if (
-                combined["shots"] >= 8
-                and combined["shots_on"] >= 3
-                and total_pressure >= 62
-                and combined5["shots"] >= 2
-                and (combined5["shots_on"] >= 1 or combined5["dangerous"] >= 6 or combined5["xg"] >= 0.08)
+                combined["shots"] >= 9
+                and combined["shots_on"] >= 4
+                and total_pressure >= 75
+                and combined5["shots"] >= 3
+                and (combined5["shots_on"] >= 1 or combined5["dangerous"] >= 8 or combined5["xg"] >= 0.10)
                 and remaining_support >= 3
-                and not (goal_diff >= 3 and total_pressure < 75)
+                and not (goal_diff >= 3 and total_pressure < 80)
             ):
+                # The stricter entry thresholds now align with the shared
+                # score floor: minimum qualifying values produce score 86.
                 p = 81 + min(5, total_pressure * 0.04) + min(3, combined["shots_on"] * 0.5)
                 _add("🚀 OVER 1.5 REMAINING GOALS", p)
 
@@ -1883,6 +1888,11 @@ def analyze_live_match(fixture):
                 and combined["dangerous"] <= 6
                 and combined["xg"] <= 0.05
                 and combined["corners"] <= 1
+                and combined5["shots"] == 0
+                and combined5["shots_on"] == 0
+                and combined5["dangerous"] <= 2
+                and combined5["xg"] <= 0.02
+                and combined5["corners"] == 0
                 and not score_changed
                 and dynamics.get("cooling") is True
             ):
