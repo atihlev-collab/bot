@@ -1807,8 +1807,8 @@ def analyze_live_match(fixture):
             if (
                 combined["shots"] <= 1
                 and combined["shots_on"] == 0
-                and combined["dangerous"] <= 7
-                and combined["xg"] <= 0.07
+                and combined["dangerous"] <= 6
+                and combined["xg"] <= 0.06
                 and combined["corners"] <= 1
                 and not score_changed
                 and dynamics.get("cooling") is True
