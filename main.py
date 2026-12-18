@@ -1726,14 +1726,14 @@ def analyze_live_match(fixture):
                     or h5["dangerous"] >= 5
                     or h5["corners"] >= 1
                 )
-                and home_pressure_5 >= away_pressure_5 + 4
-                and home_pressure_5 >= 10
+                and home_pressure_5 >= away_pressure_5 + 5
+                and home_pressure_5 >= 12
             )
             if (
-                h["shots"] >= 6
-                and h["shots_on"] >= 2
-                and home_pressure >= 50
-                and home_pressure >= away_pressure + 22
+                h["shots"] >= 7
+                and h["shots_on"] >= 3
+                and home_pressure >= 54
+                and home_pressure >= away_pressure + 26
                 and home_support >= 3
                 and home_fresh_support
                 and not (goal_diff >= 3 and (home_pressure < 55 or home_pressure < away_pressure + 15))
@@ -1758,15 +1758,15 @@ def analyze_live_match(fixture):
                 and away_pressure_5 >= 10
             )
             if (
-                a["shots"] >= 6
-                and a["shots_on"] >= 3
-                and away_pressure >= 55
-                and away_pressure >= home_pressure + 28
+                a["shots"] >= 7
+                and a["shots_on"] >= 4
+                and away_pressure >= 60
+                and away_pressure >= home_pressure + 32
                 and away_support >= 3
                 and away_fresh_support
                 and a5["shots"] >= 2
-                and away_pressure_5 >= home_pressure_5 + 5
-                and away_pressure_5 >= 12
+                and away_pressure_5 >= home_pressure_5 + 6
+                and away_pressure_5 >= 14
                 and not (goal_diff >= 3 and (away_pressure < 60 or away_pressure < home_pressure + 20))
             ):
                 p = 81 + min(5, max(0, away_pressure - 36) * 0.08) + min(3, a["shots_on"] * 1.2) + min(1, max(0, away_pressure - home_pressure - 12) * 0.04)
@@ -1791,9 +1791,9 @@ def analyze_live_match(fixture):
                 )
             )
             if (
-                combined["shots"] >= 6
+                combined["shots"] >= 5
                 and combined["shots_on"] >= 2
-                and total_pressure >= 50
+                and total_pressure >= 48
                 and first_half_support >= 3
                 and recent_goal_threat
                 and combined5["shots"] >= 2
@@ -1805,10 +1805,10 @@ def analyze_live_match(fixture):
         # both teams must be quiet across the complete rolling window.
         if 29 <= minute <= 36 and not red_in_window:
             if (
-                combined["shots"] <= 1
+                combined["shots"] <= 2
                 and combined["shots_on"] == 0
-                and combined["dangerous"] <= 6
-                and combined["xg"] <= 0.06
+                and combined["dangerous"] <= 7
+                and combined["xg"] <= 0.07
                 and combined["corners"] <= 1
                 and not score_changed
                 and dynamics.get("cooling") is True
@@ -1820,12 +1820,12 @@ def analyze_live_match(fixture):
         if 29 <= minute <= 38 and goal_diff <= 2:
             recent_corner_pressure = _pressure(combined5)
             if (
-                combined["corners"] >= 6
+                combined["corners"] >= 5
                 and combined5["corners"] >= 2
-                and combined["shots"] >= 5
-                and (combined["dangerous"] >= 15 or combined["shots_on"] >= 3)
-                and total_pressure >= 50
-                and recent_corner_pressure >= 18
+                and combined["shots"] >= 4
+                and (combined["dangerous"] >= 14 or combined["shots_on"] >= 3)
+                and total_pressure >= 48
+                and recent_corner_pressure >= 17
             ):
                 if betano_live_market_available(fixture_id, "FH_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.2) + min(3, total_pressure * 0.04)
@@ -1837,9 +1837,9 @@ def analyze_live_match(fixture):
         recent_cards_5 = combined5["yellow"] + combined5["red"]
         if 70 <= minute <= 78 and goal_diff <= 2:
             card_activity = (
-                combined["fouls"] >= 7
+                combined["fouls"] >= 6
                 and recent_cards >= 2
-                and combined5["fouls"] >= 2
+                and combined5["fouls"] >= 1
                 and recent_cards_5 >= 1
             )
             if card_activity:
@@ -1857,11 +1857,11 @@ def analyze_live_match(fixture):
                 best_pressure >= 36,
             ))
             if (
-                combined["shots"] >= 9
+                combined["shots"] >= 8
                 and combined["shots_on"] >= 4
-                and total_pressure >= 75
+                and total_pressure >= 72
                 and combined5["shots"] >= 3
-                and (combined5["shots_on"] >= 1 or combined5["dangerous"] >= 8 or combined5["xg"] >= 0.10)
+                and (combined5["shots_on"] >= 1 or combined5["dangerous"] >= 7 or combined5["xg"] >= 0.10)
                 and remaining_support >= 3
                 and not (goal_diff >= 3 and total_pressure < 80)
             ):
@@ -1874,11 +1874,11 @@ def analyze_live_match(fixture):
         # continued attacking pressure; do not demand four simultaneous totals.
         if 72 <= minute <= 78 and goal_diff <= 2:
             if (
-                combined["corners"] >= 4
+                combined["corners"] >= 3
                 and combined5["corners"] >= 1
-                and combined["shots"] >= 5
-                and (combined["dangerous"] >= 10 or combined["shots_on"] >= 2)
-                and total_pressure >= 36
+                and combined["shots"] >= 4
+                and (combined["dangerous"] >= 9 or combined["shots_on"] >= 2)
+                and total_pressure >= 34
             ):
                 if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.5) + min(3, total_pressure * 0.04)
