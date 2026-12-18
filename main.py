@@ -1798,7 +1798,7 @@ def analyze_live_match(fixture):
                 and recent_goal_threat
                 and combined5["shots"] >= 2
             ):
-                p = 81 + min(5, total_pressure * 0.07) + min(3, combined["shots_on"] * 0.8)
+                p = 82 + min(5, total_pressure * 0.07) + min(3, combined["shots_on"] * 0.8)
                 _add("⚽ OVER 0.5 FIRST HALF GOALS (GOAL BEFORE HALF-TIME)", p)
 
         # 3) UNDER 0.5 FIRST-HALF GOALS — intentionally conservative:
@@ -1843,7 +1843,7 @@ def analyze_live_match(fixture):
                 and recent_cards_5 >= 1
             )
             if card_activity:
-                p = 81 + min(5, combined["fouls"] * 0.22) + min(4, recent_cards * 1.3)
+                p = 82.1 + min(5, combined["fouls"] * 0.22) + min(4, recent_cards * 1.3)
                 if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
                     _add("🟨 OVER 1.5 NEXT CARDS", p)
 
