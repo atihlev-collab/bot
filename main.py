@@ -1187,11 +1187,17 @@ def betano_live_market_available(fixture_id, market_type):
     if market_type not in ("FH_CORNERS", "NEXT_CORNERS", "NEXT_CARDS"):
         return False
     betano_catalog = get_betano_market_catalog(fixture_id)
-    available = bool(betano_catalog) and _catalog_has_market(betano_catalog, market_type)
+    live_catalog = get_live_market_catalog(fixture_id)
+    # Accept a category confirmed by Betano or the API-Football LIVE odds feed.
+    betano_available = bool(betano_catalog) and _catalog_has_market(betano_catalog, market_type)
+    api_live_available = bool(live_catalog) and _catalog_has_market(live_catalog, market_type)
+    available = betano_available or api_live_available
     print(
-        "BETANO CATEGORY CHECK:",
+        "LIVE CATEGORY CHECK:",
         fixture_id,
         market_type,
+        "BETANO=", betano_available,
+        "API_LIVE=", api_live_available,
         "AVAILABLE=", available,
     )
     return available
@@ -1702,12 +1708,11 @@ def analyze_live_match(fixture):
 
         signals = [red_card_signal] if red_card_signal else []
 
-        def _add(market, quality_score):
-            # This is a rule-based quality score, not a statistically calibrated probability.
+        def _add(market, quality_score, minimum=87.0):
+            # Rule-based score, not a calibrated probability. Corners/cards
+            # use a slightly lower floor because their evidence gates are separate.
             quality_score = round(max(0.0, min(90.0, float(quality_score))), 1)
-            # Slightly tighter shared LIVE quality floor across every market.
-            # Keep all market-specific evidence rules unchanged.
-            if quality_score >= 87.0:
+            if quality_score >= minimum:
                 signals.append((market, quality_score, minute, quality_score))
 
         # 1) NEXT GOAL HOME / AWAY — require sustained directional pressure
@@ -1730,10 +1735,10 @@ def analyze_live_match(fixture):
                 and home_pressure_5 >= 12
             )
             if (
-                h["shots"] >= 7
+                h["shots"] >= 8
                 and h["shots_on"] >= 3
-                and home_pressure >= 54
-                and home_pressure >= away_pressure + 26
+                and home_pressure >= 58
+                and home_pressure >= away_pressure + 30
                 and home_support >= 3
                 and home_fresh_support
                 and not (goal_diff >= 3 and (home_pressure < 55 or home_pressure < away_pressure + 15))
@@ -1758,10 +1763,10 @@ def analyze_live_match(fixture):
                 and away_pressure_5 >= 10
             )
             if (
-                a["shots"] >= 7
+                a["shots"] >= 8
                 and a["shots_on"] >= 4
-                and away_pressure >= 60
-                and away_pressure >= home_pressure + 32
+                and away_pressure >= 64
+                and away_pressure >= home_pressure + 36
                 and away_support >= 3
                 and away_fresh_support
                 and a5["shots"] >= 2
@@ -1820,16 +1825,16 @@ def analyze_live_match(fixture):
         if 29 <= minute <= 38 and goal_diff <= 2:
             recent_corner_pressure = _pressure(combined5)
             if (
-                combined["corners"] >= 5
-                and combined5["corners"] >= 2
-                and combined["shots"] >= 4
-                and (combined["dangerous"] >= 14 or combined["shots_on"] >= 3)
-                and total_pressure >= 48
-                and recent_corner_pressure >= 17
+                combined["corners"] >= 4
+                and combined5["corners"] >= 1
+                and combined["shots"] >= 3
+                and (combined["dangerous"] >= 11 or combined["shots_on"] >= 2)
+                and total_pressure >= 42
+                and recent_corner_pressure >= 13
             ):
                 if betano_live_market_available(fixture_id, "FH_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.2) + min(3, total_pressure * 0.04)
-                    _add("🚩 FIRST HALF OVER 1.5 CORNERS", p)
+                    _add("🚩 FIRST HALF OVER 1.5 CORNERS", p, minimum=85.5)
 
         # 5) OVER 1.5 NEXT CARDS — require a high foul/card rate over 15m
         # and proof that the disciplinary tempo is still active in the last 5m.
@@ -1837,15 +1842,15 @@ def analyze_live_match(fixture):
         recent_cards_5 = combined5["yellow"] + combined5["red"]
         if 70 <= minute <= 78 and goal_diff <= 2:
             card_activity = (
-                combined["fouls"] >= 6
-                and recent_cards >= 2
+                combined["fouls"] >= 5
+                and recent_cards >= 1
                 and combined5["fouls"] >= 1
                 and recent_cards_5 >= 1
             )
             if card_activity:
                 p = 82.1 + min(5, combined["fouls"] * 0.22) + min(4, recent_cards * 1.3)
                 if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
-                    _add("🟨 OVER 1.5 NEXT CARDS", p)
+                    _add("🟨 OVER 1.5 NEXT CARDS", p, minimum=85.5)
 
         # 6) OVER 1.5 REMAINING GOALS — requires multiple clear attacking
         # indicators, but not every statistic to cross a separate high threshold.
@@ -1874,15 +1879,15 @@ def analyze_live_match(fixture):
         # continued attacking pressure; do not demand four simultaneous totals.
         if 72 <= minute <= 78 and goal_diff <= 2:
             if (
-                combined["corners"] >= 3
+                combined["corners"] >= 2
                 and combined5["corners"] >= 1
-                and combined["shots"] >= 4
-                and (combined["dangerous"] >= 9 or combined["shots_on"] >= 2)
-                and total_pressure >= 34
+                and combined["shots"] >= 3
+                and (combined["dangerous"] >= 8 or combined["shots_on"] >= 2)
+                and total_pressure >= 30
             ):
                 if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.5) + min(3, total_pressure * 0.04)
-                    _add("🚩 OVER 1.5 NEXT CORNERS", p)
+                    _add("🚩 OVER 1.5 NEXT CORNERS", p, minimum=85.5)
 
         # 8) UNDER 0.5 REMAINING GOALS — keep a strict cooling requirement.
         if 70 <= minute <= 80:
