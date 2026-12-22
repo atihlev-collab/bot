@@ -1875,15 +1875,15 @@ def analyze_live_match(fixture):
                 p = 81 + min(5, total_pressure * 0.04) + min(3, combined["shots_on"] * 0.5)
                 _add("🚀 OVER 1.5 REMAINING GOALS", p)
 
-        # 7) OVER 1.5 NEXT CORNERS — at least one recent corner plus
-        # continued attacking pressure; do not demand four simultaneous totals.
+        # 7) OVER 1.5 NEXT CORNERS — require recent corner activity
+        # and a modestly higher pressure floor without over-filtering.
         if 72 <= minute <= 78 and goal_diff <= 2:
             if (
-                combined["corners"] >= 4
-                and combined5["corners"] >= 2
+                combined["corners"] >= 3
+                and combined5["corners"] >= 1
                 and combined["shots"] >= 4
                 and (combined["dangerous"] >= 10 or combined["shots_on"] >= 2)
-                and total_pressure >= 40
+                and total_pressure >= 38
             ):
                 if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.5) + min(3, total_pressure * 0.04)
