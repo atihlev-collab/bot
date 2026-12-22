@@ -1879,11 +1879,11 @@ def analyze_live_match(fixture):
         # continued attacking pressure; do not demand four simultaneous totals.
         if 72 <= minute <= 78 and goal_diff <= 2:
             if (
-                combined["corners"] >= 3
-                and combined5["corners"] >= 1
+                combined["corners"] >= 4
+                and combined5["corners"] >= 2
                 and combined["shots"] >= 4
                 and (combined["dangerous"] >= 10 or combined["shots_on"] >= 2)
-                and total_pressure >= 35
+                and total_pressure >= 40
             ):
                 if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.5) + min(3, total_pressure * 0.04)
