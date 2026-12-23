@@ -1551,6 +1551,7 @@ def analyze_live_match(fixture):
     deltas over a rolling fifteen-minute window, with a separate last-five-
     minute activity confirmation. Cumulative totals are not signal evidence.
     """
+    red_card_signal = None
     try:
         fixture_id = int(fixture["fixture"]["id"])
         minute = int(fixture["fixture"]["status"].get("elapsed") or 0)
@@ -1818,7 +1819,7 @@ def analyze_live_match(fixture):
                 and not score_changed
                 and dynamics.get("cooling") is True
             ):
-                _add("⚽ UNDER 0.5 FIRST HALF GOALS (NO MORE GOALS BEFORE HT)", 86)
+                _add("⚽ UNDER 0.5 FIRST HALF GOALS (NO MORE GOALS BEFORE HT)", 86, minimum=86)
 
         # 4) FIRST HALF OVER 1.5 CORNERS — require a corner in the last
         # five minutes plus stronger 15m pressure to avoid stale corner bursts.
@@ -1905,7 +1906,7 @@ def analyze_live_match(fixture):
                 and not score_changed
                 and dynamics.get("cooling") is True
             ):
-                _add("⚽ UNDER 0.5 GOALS (NO MORE GOALS)", 86)
+                _add("⚽ UNDER 0.5 GOALS (NO MORE GOALS)", 86, minimum=86)
 
         # 9) LATE GOAL — require a fresh last-five-minute threat and
         # at least three independent supporting indicators.
