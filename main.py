@@ -1709,7 +1709,7 @@ def analyze_live_match(fixture):
 
         signals = [red_card_signal] if red_card_signal else []
 
-        def _add(market, quality_score, minimum=87.0):
+        def _add(market, quality_score, minimum=86.0):
             # Rule-based score, not a calibrated probability. Corners/cards
             # use a slightly lower floor because their evidence gates are separate.
             quality_score = round(max(0.0, min(90.0, float(quality_score))), 1)
@@ -1835,7 +1835,7 @@ def analyze_live_match(fixture):
             ):
                 if betano_live_market_available(fixture_id, "FH_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.2) + min(3, total_pressure * 0.04)
-                    _add("🚩 FIRST HALF OVER 1.5 CORNERS", p, minimum=85.5)
+                    _add("🚩 FIRST HALF OVER 1.5 CORNERS", p, minimum=86.0)
 
         # 5) OVER 1.5 NEXT CARDS — require a high foul/card rate over 15m
         # and proof that the disciplinary tempo is still active in the last 5m.
@@ -1851,7 +1851,7 @@ def analyze_live_match(fixture):
             if card_activity:
                 p = 82.1 + min(5, combined["fouls"] * 0.22) + min(4, recent_cards * 1.3)
                 if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
-                    _add("🟨 OVER 1.5 NEXT CARDS", p, minimum=85.5)
+                    _add("🟨 OVER 1.5 NEXT CARDS", p, minimum=86.0)
 
         # 6) OVER 1.5 REMAINING GOALS — requires multiple clear attacking
         # indicators, but not every statistic to cross a separate high threshold.
@@ -1888,7 +1888,7 @@ def analyze_live_match(fixture):
             ):
                 if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.5) + min(3, total_pressure * 0.04)
-                    _add("🚩 OVER 1.5 NEXT CORNERS", p, minimum=86.5)
+                    _add("🚩 OVER 1.5 NEXT CORNERS", p, minimum=86.0)
 
         # 8) UNDER 0.5 REMAINING GOALS — keep a strict cooling requirement.
         if 70 <= minute <= 80:
@@ -9888,9 +9888,9 @@ def live_loop():
             # The analyzer has already applied the market-specific fifteen-minute
             # gates. This is a final common quality floor, not a daily quota.
             if (
-                quality_score < 84.0
-                or probability < 84.0
-                or confidence < 84.0
+                quality_score < 86.0
+                or probability < 86.0
+                or confidence < 86.0
             ):
                 print(
                     "LIVE QUALITY REJECT:",
