@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from telegram import Bot
 
 from config import BOT_TOKEN, API_KEY, CHAT_ID
+from live_match_dynamics import record_live_snapshot, evaluate_match_dynamics
 
 # =========================================================
 # CONFIG
@@ -32,6 +33,9 @@ HEADERS = {
 LIVE_BETS = {}
 
 TZ = ZoneInfo("Europe/Sofia")
+
+LIVE_SCAN_INTERVAL = 60  # LIVE scan every minute, start-to-start
+PREMATCH_SCAN_INTERVAL = 3600  # PREMATCH scan every hour
 
 bot = Bot(token=BOT_TOKEN)
 
@@ -90,6 +94,7 @@ sent_live = {}
 sent_prematch = {}
 team_form_cache = {}
 odds_cache = {}
+prematch_odds_cache = {}
 live_market_cache = {}
 betano_market_cache = {}
 
@@ -98,41 +103,78 @@ betano_market_cache = {}
 # =========================================================
 
 def init_database():
-
-    conn = sqlite3.connect(
-        "v3_ai.db"
-    )
-
+    conn = sqlite3.connect("v3_ai.db")
     cursor = conn.cursor()
 
     cursor.execute("""
-
-    CREATE TABLE IF NOT EXISTS signals (
-
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-        fixture_id INTEGER,
-
-        country TEXT,
-        league TEXT,
-
-        home_team TEXT,
-        away_team TEXT,
-
-        market TEXT,
-
-        odd REAL,
-
-        confidence REAL,
-
-        result TEXT,
-
-        created_at TEXT
-
-    )
-
+        CREATE TABLE IF NOT EXISTS signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fixture_id INTEGER,
+            country TEXT,
+            league TEXT,
+            home_team TEXT,
+            away_team TEXT,
+            market TEXT,
+            odd REAL,
+            confidence REAL,
+            result TEXT,
+            created_at TEXT
+        )
     """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS live_signal_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fixture_id INTEGER NOT NULL,
+            market TEXT NOT NULL,
+            signal_date TEXT NOT NULL,
+            sent_at TEXT NOT NULL,
+            UNIQUE(fixture_id, signal_date)
+        )
+    """)
+
+    # Keep the legacy table intact for historical records. The new table
+    # permits multiple distinct LIVE markets from the same fixture per day.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS live_signal_log_multi (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fixture_id INTEGER NOT NULL,
+            market TEXT NOT NULL,
+            signal_date TEXT NOT NULL,
+            sent_at TEXT NOT NULL,
+            minute INTEGER,
+            home_goals_at_signal INTEGER,
+            away_goals_at_signal INTEGER,
+            rule_score REAL,
+            result TEXT,
+            settled_at TEXT,
+            UNIQUE(fixture_id, market, signal_date)
+        )
+    """)
+    # Safe in-place migration: retain every historical LIVE log row.
+    existing_columns = {
+        row[1] for row in cursor.execute(
+            "PRAGMA table_info(live_signal_log_multi)"
+        ).fetchall()
+    }
+    for column, definition in (
+        ("minute", "INTEGER"),
+        ("home_goals_at_signal", "INTEGER"),
+        ("away_goals_at_signal", "INTEGER"),
+        ("rule_score", "REAL"),
+        ("result", "TEXT"),
+        ("settled_at", "TEXT"),
+    ):
+        if column not in existing_columns:
+            cursor.execute(
+                f"ALTER TABLE live_signal_log_multi ADD COLUMN {column} {definition}"
+            )
+    cursor.execute("""
+        INSERT OR IGNORE INTO live_signal_log_multi
+            (fixture_id, market, signal_date, sent_at)
+        SELECT fixture_id, market, signal_date, sent_at
+        FROM live_signal_log
+    """)
     conn.commit()
     conn.close()
 
@@ -192,31 +234,86 @@ def blocked_league(league):
 # =========================================================
 
 def get_live_matches():
+    """
+    Fetch live fixtures. If the provider's live=all filter unexpectedly returns
+    an empty list, fall back to today's fixtures in Sofia time and retain only
+    statuses that are actually in play. This avoids treating an empty live
+    filter response as proof that there are no live matches.
+    """
+    live_statuses = {
+        "1H", "HT", "2H", "ET", "BT", "P", "LIVE",
+        "INT", "SUSP", "PEN"
+    }
 
-    try:
+    def request_fixtures(params, label):
+        try:
+            response = requests.get(
+                f"{BASE_URL}/fixtures",
+                headers=HEADERS,
+                params=params,
+                timeout=25
+            )
+            print(f"{label} API HTTP:", response.status_code)
+            response.raise_for_status()
+            data = response.json()
+            errors = data.get("errors") or {}
+            if errors:
+                print(f"{label} API ERRORS:", errors)
+            fixtures = data.get("response") or []
+            print(
+                f"{label} API RESULTS:",
+                len(fixtures),
+                "| paging=", data.get("paging"),
+                "| parameters=", data.get("parameters")
+            )
+            return fixtures
+        except requests.exceptions.RequestException as e:
+            print(f"{label} API REQUEST ERROR:", repr(e))
+            if getattr(e, "response", None) is not None:
+                print(f"{label} API ERROR BODY:", e.response.text[:1000])
+            return None
+        except (ValueError, TypeError, AttributeError) as e:
+            print(f"{label} API PARSE ERROR:", repr(e))
+            return None
+        except Exception as e:
+            print(f"{label} API UNEXPECTED ERROR:", repr(e))
+            return None
 
-        r = requests.get(
+    # Primary API-Football live endpoint.
+    live_fixtures = request_fixtures({"live": "all"}, "LIVE")
+    if live_fixtures:
+        return live_fixtures
 
-            f"{BASE_URL}/fixtures",
-
-            headers=HEADERS,
-
-            params={
-                "live": "all"
-            },
-
-            timeout=20
-
-        ).json()
-
-        return r.get(
-            "response",
-            []
-        )
-
-    except:
-
+    print("LIVE API FALLBACK: live=all returned no fixtures; checking today's fixtures")
+    today = datetime.now(TZ).strftime("%Y-%m-%d")
+    daily_fixtures = request_fixtures(
+        {"date": today, "timezone": "Europe/Sofia"},
+        "LIVE DATE FALLBACK"
+    )
+    if daily_fixtures is None:
         return []
+
+    live_results = []
+    for fixture in daily_fixtures:
+        try:
+            status = str(
+                fixture.get("fixture", {}).get("status", {}).get("short", "")
+            ).upper()
+            if status in live_statuses:
+                live_results.append(fixture)
+        except (AttributeError, TypeError):
+            continue
+
+    print(
+        "LIVE DATE FALLBACK IN-PLAY RESULTS:",
+        len(live_results),
+        "| date=", today,
+        "| statuses=", sorted({
+            str(x.get("fixture", {}).get("status", {}).get("short", ""))
+            for x in live_results
+        })
+    )
+    return live_results
 
 # =========================================================
 # LIVE STATISTICS
@@ -285,6 +382,280 @@ def get_odds(fixture_id):
     except:
 
         return []
+
+
+def get_prematch_match_odds(fixture_id):
+
+    if fixture_id in prematch_odds_cache:
+        cache_time, data = prematch_odds_cache[fixture_id]
+        if time.time() - cache_time < 120:
+            return data
+
+    try:
+        print("GET ODDS FOR:", fixture_id)
+
+        odds = get_odds(fixture_id)
+        if not odds:
+            return None
+
+        bookmakers = odds[0].get("bookmakers", [])
+
+        print(
+            "BOOKMAKERS:",
+            [(b.get("id"), b.get("name")) for b in bookmakers]
+        )
+
+        # PREMATCH uses any API-Football bookmaker with a valid 1X2 market.
+        # Do not require Betano or a minimum bookmaker count.
+        selected_bookmaker = None
+
+        # A listed Match Winner market can still have incomplete Home/Draw/Away prices.
+        # Select only a bookmaker that provides all three valid odds.
+        def _norm_prematch(value):
+            return " ".join(
+                str(value or "").strip().lower().replace("_", " ").split()
+            )
+
+        for bookmaker in bookmakers:
+            bookmaker_bets = bookmaker.get("bets", [])
+            complete_1x2 = False
+
+            for bet in bookmaker_bets:
+                bet_name = _norm_prematch(bet.get("name"))
+                if bet_name not in ("match winner", "1x2", "winner"):
+                    continue
+
+                outcomes = {
+                    _norm_prematch(v.get("value")): v.get("odd")
+                    for v in bet.get("values", [])
+                }
+
+                try:
+                    home_price = float(outcomes.get("home"))
+                    draw_price = float(outcomes.get("draw"))
+                    away_price = float(outcomes.get("away"))
+                    complete_1x2 = all(
+                        price > 1.0
+                        for price in (home_price, draw_price, away_price)
+                    )
+                except (TypeError, ValueError):
+                    complete_1x2 = False
+
+                if complete_1x2:
+                    break
+
+            if complete_1x2:
+                selected_bookmaker = bookmaker
+                break
+
+        if selected_bookmaker is None:
+            print("PREMATCH NO BOOKMAKER WITH COMPLETE 1X2:", fixture_id)
+            return None
+
+        bets = selected_bookmaker.get("bets", [])
+        print("PREMATCH USING API-FOOTBALL BOOKMAKER:", selected_bookmaker.get("id"), selected_bookmaker.get("name"))
+
+        home_odd = None
+        draw_odd = None
+        away_odd = None
+        over25_odd = None
+        under25_odd = None
+        btts_odd = None
+        home_over15_odd = None
+        away_over15_odd = None
+        over35_odd = None
+
+        def clean_text(value):
+            return " ".join(str(value or "").strip().lower().replace("_", " ").split())
+
+        def safe_float(value):
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        for bet in bets:
+            bet_name_raw = bet.get("name", "")
+            bet_name = clean_text(bet_name_raw)
+            values = bet.get("values", [])
+
+            print("BET NAME:", bet_name_raw)
+
+            # 1X2
+            if bet_name in ("match winner", "1x2", "winner"):
+                for value in values:
+                    value_name = clean_text(value.get("value"))
+                    odd = safe_float(value.get("odd"))
+                    if value_name == "home":
+                        home_odd = odd
+                    elif value_name == "draw":
+                        draw_odd = odd
+                    elif value_name == "away":
+                        away_odd = odd
+
+            # BTTS
+            if (
+                "both teams to score" in bet_name
+                or bet_name == "btts"
+            ):
+                for value in values:
+                    if clean_text(value.get("value")) in ("yes", "btts yes"):
+                        btts_odd = safe_float(value.get("odd"))
+
+            # Full-match goal totals: Over 2.5 / Under 2.5 / Over 3.5
+            is_full_goal_total = (
+                bet_name in ("goals over/under", "over/under", "total goals")
+                or (
+                    "goal" in bet_name
+                    and "over/under" in bet_name
+                    and "home" not in bet_name
+                    and "away" not in bet_name
+                    and "team" not in bet_name
+                    and "first half" not in bet_name
+                    and "second half" not in bet_name
+                )
+            )
+
+            if is_full_goal_total:
+                for value in values:
+                    value_name = clean_text(value.get("value"))
+                    odd = safe_float(value.get("odd"))
+                    if value_name in ("over 2.5", "over 2.5 goals"):
+                        over25_odd = odd
+                    elif value_name in ("under 2.5", "under 2.5 goals"):
+                        under25_odd = odd
+                    elif value_name in ("over 3.5", "over 3.5 goals"):
+                        over35_odd = odd
+
+            # Betano/API naming differs by competition. Support the common
+            # Home/Away Team Total variants without confusing them with 1X2.
+            is_home_total = (
+                ("home" in bet_name and "total" in bet_name and "goal" in bet_name)
+                or bet_name in (
+                    "home team over/under",
+                    "home team total",
+                    "home goals over/under"
+                )
+            )
+
+            is_away_total = (
+                ("away" in bet_name and "total" in bet_name and "goal" in bet_name)
+                or bet_name in (
+                    "away team over/under",
+                    "away team total",
+                    "away goals over/under"
+                )
+            )
+
+            if is_home_total:
+                for value in values:
+                    value_name = clean_text(value.get("value"))
+                    if value_name in ("over 1.5", "over 1.5 goals"):
+                        home_over15_odd = safe_float(value.get("odd"))
+
+            if is_away_total:
+                for value in values:
+                    value_name = clean_text(value.get("value"))
+                    if value_name in ("over 1.5", "over 1.5 goals"):
+                        away_over15_odd = safe_float(value.get("odd"))
+
+        # PREMATCH safety: use the lowest valid price for each goal/BTTS
+        # market across bookmakers returned by API-Football, not just the first
+        # bookmaker selected for 1X2. This avoids overstating the displayed price.
+        conservative = {
+            "over25": [], "under25": [], "btts": [],
+            "home_over15": [], "away_over15": [], "over35": []
+        }
+        for book in bookmakers:
+            for bet in book.get("bets", []):
+                name = clean_text(bet.get("name", ""))
+                vals = bet.get("values", [])
+                if "both teams to score" in name or name == "btts":
+                    for val in vals:
+                        if clean_text(val.get("value")) in ("yes", "btts yes"):
+                            price = safe_float(val.get("odd"))
+                            if price and price > 1:
+                                conservative["btts"].append(price)
+                full_total = (
+                    name in ("goals over/under", "over/under", "total goals")
+                    or ("goal" in name and "over/under" in name
+                        and not any(k in name for k in ("home", "away", "team", "first half", "second half")))
+                )
+                if full_total:
+                    for val in vals:
+                        outcome = clean_text(val.get("value"))
+                        price = safe_float(val.get("odd"))
+                        if not price or price <= 1:
+                            continue
+                        if outcome in ("over 2.5", "over 2.5 goals"):
+                            conservative["over25"].append(price)
+                        elif outcome in ("under 2.5", "under 2.5 goals"):
+                            conservative["under25"].append(price)
+                        elif outcome in ("over 3.5", "over 3.5 goals"):
+                            conservative["over35"].append(price)
+                is_home_total = ("home" in name and "total" in name and "goal" in name) or name in ("home team over/under", "home team total", "home goals over/under")
+                is_away_total = ("away" in name and "total" in name and "goal" in name) or name in ("away team over/under", "away team total", "away goals over/under")
+                if is_home_total or is_away_total:
+                    for val in vals:
+                        if clean_text(val.get("value")) in ("over 1.5", "over 1.5 goals"):
+                            price = safe_float(val.get("odd"))
+                            if price and price > 1:
+                                conservative["home_over15" if is_home_total else "away_over15"].append(price)
+
+        if conservative["over25"]:
+            over25_odd = min(conservative["over25"])
+        if conservative["under25"]:
+            under25_odd = min(conservative["under25"])
+        if conservative["btts"]:
+            btts_odd = min(conservative["btts"])
+        if conservative["home_over15"]:
+            home_over15_odd = min(conservative["home_over15"])
+        if conservative["away_over15"]:
+            away_over15_odd = min(conservative["away_over15"])
+        if conservative["over35"]:
+            over35_odd = min(conservative["over35"])
+
+        print(
+            "ODDS FOUND:",
+            home_odd,
+            draw_odd,
+            away_odd,
+            over25_odd,
+            under25_odd,
+            btts_odd,
+            home_over15_odd,
+            away_over15_odd,
+            over35_odd
+        )
+
+        # Keep 1X2 as the basic bookmaker market-integrity check, but goal-market
+        # odds are allowed to be None when the selected bookmaker does not offer that market.
+        if (
+            home_odd is None
+            or draw_odd is None
+            or away_odd is None
+        ):
+            print("PREMATCH INCOMPLETE 1X2 ODDS:", home_odd, draw_odd, away_odd)
+            return None
+
+        result = (
+            home_odd,
+            draw_odd,
+            away_odd,
+            over25_odd,
+            under25_odd,
+            btts_odd,
+            home_over15_odd,
+            away_over15_odd,
+            over35_odd
+        )
+
+        prematch_odds_cache[fixture_id] = (time.time(), result)
+        return result
+
+    except Exception as e:
+        print("GET PREMATCH MATCH ODDS ERROR:", repr(e))
+        return None
 
 
 # =========================================================
@@ -484,33 +855,38 @@ def get_match_odds(fixture_id):
 # =========================================================
 
 def extract(team, stat_name):
+    """Read API-Football stats with normalized names and decimal support."""
+    aliases = {
+        "expected goals": {"expected goals", "expected_goals", "expected goals (xg)", "xg"},
+        "shots on goal": {"shots on goal", "shots on target"},
+        "total shots": {"total shots"},
+        "corner kicks": {"corner kicks", "corners"},
+        "ball possession": {"ball possession"},
+    }
+
+    def normalize(value):
+        return " ".join(
+            str(value or "").strip().lower().replace("_", " ").split()
+        )
+
+    wanted = normalize(stat_name)
+    accepted = aliases.get(wanted, {wanted})
 
     try:
+        for stat in team.get("statistics", []):
+            if normalize(stat.get("type")) not in accepted:
+                continue
 
-        for stat in team["statistics"]:
+            value = stat.get("value")
+            if value is None or value == "":
+                return 0
 
-            if stat["type"] == stat_name:
+            if isinstance(value, str):
+                value = value.replace("%", "").strip()
 
-                value = stat["value"]
-
-                if value is None:
-                    return 0
-
-                if isinstance(value, str):
-
-                    value = value.replace("%", "")
-
-                    try:
-                        value = int(value)
-
-                    except:
-
-                        return 0
-
-                return value
-
-    except:
-
+            number = float(value)
+            return int(number) if number.is_integer() else number
+    except (TypeError, ValueError, AttributeError):
         pass
 
     return 0
@@ -619,70 +995,68 @@ def calculate_pressure(team):
 # =========================================================
 
 def get_upcoming_matches():
-
+    """Fetch not-yet-started fixtures in the next 24 hours (Sofia local time)."""
     matches = []
-
     now = datetime.now(TZ)
+    seen_fixture_ids = set()
+    upcoming_statuses = {"NS", "TBD"}
 
+    # Two calendar dates are needed because a 24-hour window can cross midnight.
     for i in range(2):
-
-        date = (
-            now + timedelta(days=i)
-        ).strftime("%Y-%m-%d")
-
+        date = (now + timedelta(days=i)).strftime("%Y-%m-%d")
         try:
-
-            r = requests.get(
-
+            response = requests.get(
                 f"{BASE_URL}/fixtures",
-
                 headers=HEADERS,
-
                 params={
-                    "date": date
+                    "date": date,
+                    "timezone": "Europe/Sofia"
                 },
+                timeout=25
+            )
+            print("PREMATCH API HTTP:", date, response.status_code)
+            response.raise_for_status()
+            data = response.json()
+            errors = data.get("errors") or {}
+            if errors:
+                print("PREMATCH API ERRORS:", date, errors)
+            day_matches = data.get("response") or []
+            print("PREMATCH API RESULTS:", date, len(day_matches))
 
-                timeout=20
+            for match in day_matches:
+                fixture = match.get("fixture") or {}
+                status = str((fixture.get("status") or {}).get("short") or "").upper()
+                if status not in upcoming_statuses:
+                    continue
 
-            ).json()
+                fixture_id = fixture.get("id")
+                if fixture_id is None or fixture_id in seen_fixture_ids:
+                    continue
 
-            for match in r.get(
-                "response",
-                []
-            ):
+                fixture_date = fixture.get("date")
+                if not fixture_date:
+                    continue
 
                 fixture_time = datetime.fromisoformat(
-                    match["fixture"]["date"].replace(
-                        "Z",
-                        "+00:00"
-                    )
-                )
+                    fixture_date.replace("Z", "+00:00")
+                ).astimezone(TZ)
+                minutes_left = (fixture_time - now).total_seconds() / 60
 
-                fixture_time = fixture_time.astimezone(
-                    TZ
-                )
+                if 0 <= minutes_left <= 24 * 60:
+                    matches.append(match)
+                    seen_fixture_ids.add(fixture_id)
 
-                hours_left = (
-                    fixture_time - now
-                ).total_seconds() / 3600
+        except requests.exceptions.RequestException as e:
+            print("PREMATCH API REQUEST ERROR:", date, repr(e))
+            if getattr(e, "response", None) is not None:
+                print("PREMATCH API ERROR BODY:", e.response.text[:1000])
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            print("PREMATCH API PARSE ERROR:", date, repr(e))
+        except Exception as e:
+            print("PREMATCH API UNEXPECTED ERROR:", date, repr(e))
 
-                if 0 <= hours_left <= 12:
-
-                    matches.append(
-                        match
-                    )
-
-        except:
-
-            pass
-
-    matches.sort(
-
-        key=lambda x:
-        x["fixture"]["date"]
-
-    )
-
+    matches.sort(key=lambda x: x["fixture"]["date"])
+    print("PREMATCH MATCHES IN NEXT 24H WINDOW:", len(matches))
     return matches
 
 
@@ -780,56 +1154,53 @@ def get_live_market_catalog(fixture_id):
 
 
 def _catalog_has_market(catalog, market_type):
-    for bet in catalog:
-        name = bet.get("name", "")
-        values = bet.get("values", [])
-        joined = " ".join([name] + values)
-
-        if market_type == "FH_CORNERS":
-            if "corner" in joined and ("first half" in joined or "1st half" in joined):
+    """Check only whether Betano lists the requested market category."""
+    market_type = str(market_type or "").upper()
+    for bet in catalog or []:
+        name = _norm_market_text(bet.get("name", ""))
+        joined = " ".join([name] + [
+            _norm_market_text(value) for value in (bet.get("values") or [])
+        ])
+        if market_type in ("FH_CORNERS", "NEXT_CORNERS"):
+            if "corner" in joined and not any(token in name for token in (
+                "handicap", "asian", "race to", "team total", "home team",
+                "away team", "first corner", "last corner", "most corners",
+                "corner winner",
+            )):
                 return True
-
-        elif market_type == "NEXT_CORNERS":
-            if "corner" in joined:
-                # Accept explicit next/remaining markets or a live corner O/U
-                # containing an Over 1.5 line.
-                if "next" in joined or "remaining" in joined or "over 1.5" in joined:
-                    return True
-
         elif market_type == "NEXT_CARDS":
-            if "card" in joined:
-                if "next" in joined or "remaining" in joined or "over 1.5" in joined:
-                    return True
-
+            if any(token in joined for token in ("card", "booking")) and not any(
+                token in name for token in (
+                    "handicap", "asian", "team total", "player", "most cards",
+                )
+            ):
+                return True
     return False
 
 
 def betano_live_market_available(fixture_id, market_type):
-    """Conservative availability gate for corner/card Telegram signals.
+    """Fail-closed, category-wide Betano check for corner/card LIVE signals.
 
-    Requires BOTH:
-      1) Betano to list that market family for the fixture pre-match; and
-      2) API-Football live odds to show a compatible in-play market now.
-
-    API-Football's /odds/live feed is not documented as bookmaker-specific,
-    so this deliberately uses both checks instead of pretending it can prove
-    a Betano live price when the feed does not expose one.
+    No exact line, selection, or price is required. A missing or failed
+    catalogue check returns False and blocks only this category signal.
     """
+    if market_type not in ("FH_CORNERS", "NEXT_CORNERS", "NEXT_CARDS"):
+        return False
     betano_catalog = get_betano_market_catalog(fixture_id)
     live_catalog = get_live_market_catalog(fixture_id)
-
-    betano_ok = _catalog_has_market(betano_catalog, market_type)
-    live_ok = _catalog_has_market(live_catalog, market_type)
-
+    # Accept a category confirmed by Betano or the API-Football LIVE odds feed.
+    betano_available = bool(betano_catalog) and _catalog_has_market(betano_catalog, market_type)
+    api_live_available = bool(live_catalog) and _catalog_has_market(live_catalog, market_type)
+    available = betano_available or api_live_available
     print(
-        "BETANO LIVE MARKET CHECK:",
+        "LIVE CATEGORY CHECK:",
         fixture_id,
         market_type,
-        "BETANO=", betano_ok,
-        "LIVE=", live_ok
+        "BETANO=", betano_available,
+        "API_LIVE=", api_live_available,
+        "AVAILABLE=", available,
     )
-
-    return betano_ok and live_ok
+    return available
 
 # =========================================================
 # CARD PRESSURE
@@ -949,413 +1320,633 @@ def calculate_card_pressure(
 
              
 # =========================================================
+# RED-CARD ADVANTAGE WATCH
+# =========================================================
+
+def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
+                               home_stats, away_stats):
+    """
+    Detect a newly observed red card, then check every LIVE scan whether the
+    team with the numerical advantage has sustained attacking pressure over
+    the immediately preceding five minutes. Red-card timing is the first
+    scan that observes the cumulative red-card counter increase.
+    """
+    try:
+        # Red-card advantage signals are only eligible through minute 80.
+        if int(minute or 0) > 80:
+            return None
+
+        home_red = int(extract(home_stats, "Red Cards") or 0)
+        away_red = int(extract(away_stats, "Red Cards") or 0)
+        home_danger = float(extract(home_stats, "Dangerous Attacks") or 0)
+        away_danger = float(extract(away_stats, "Dangerous Attacks") or 0)
+        home_shots = float(extract(home_stats, "Total Shots") or 0)
+        away_shots = float(extract(away_stats, "Total Shots") or 0)
+        home_xg = float(extract(home_stats, "Expected Goals") or 0)
+        away_xg = float(extract(away_stats, "Expected Goals") or 0)
+        now = time.time()
+
+        conn = sqlite3.connect("v3_ai.db", timeout=10)
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS red_card_advantage_watch (
+                fixture_id INTEGER PRIMARY KEY,
+                home_red INTEGER NOT NULL DEFAULT 0,
+                away_red INTEGER NOT NULL DEFAULT 0,
+                advantaged_side TEXT,
+                detected_at REAL,
+                sent INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS red_card_advantage_samples (
+                fixture_id INTEGER NOT NULL,
+                captured_at REAL NOT NULL,
+                home_danger REAL NOT NULL,
+                away_danger REAL NOT NULL,
+                home_shots REAL NOT NULL,
+                away_shots REAL NOT NULL,
+                home_xg REAL NOT NULL,
+                away_xg REAL NOT NULL,
+                PRIMARY KEY (fixture_id, captured_at)
+            )
+        """)
+        cur.execute(
+            "SELECT home_red, away_red FROM red_card_advantage_watch WHERE fixture_id=?",
+            (fixture_id,),
+        )
+        previous = cur.fetchone()
+
+        if previous is None:
+            # If the bot starts or encounters a fixture after the card, begin
+            # monitoring from this first observation instead of losing it.
+            advantaged_side = (
+                "away" if home_red > away_red
+                else "home" if away_red > home_red
+                else None
+            )
+            detected_at = now if (home_red + away_red) > 0 and advantaged_side else None
+            cur.execute("""
+                INSERT INTO red_card_advantage_watch
+                    (fixture_id, home_red, away_red, advantaged_side, detected_at, sent)
+                VALUES (?, ?, ?, ?, ?, 0)
+            """, (fixture_id, home_red, away_red, advantaged_side, detected_at))
+            if detected_at is not None:
+                cur.execute("""
+                    INSERT OR IGNORE INTO red_card_advantage_samples
+                        (fixture_id, captured_at, home_danger, away_danger,
+                         home_shots, away_shots, home_xg, away_xg)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    fixture_id, now, home_danger, away_danger,
+                    home_shots, away_shots, home_xg, away_xg,
+                ))
+                print(
+                    f"RED CARD WATCH INITIALIZED | fixture={fixture_id} | "
+                    f"advantage={advantaged_side} | detected_at_first_scan",
+                    flush=True,
+                )
+            conn.commit()
+            conn.close()
+            return None
+
+        previous_home_red, previous_away_red = int(previous[0]), int(previous[1])
+        new_red_card = (home_red + away_red) > (previous_home_red + previous_away_red)
+        if new_red_card:
+            advantaged_side = (
+                "away" if home_red > away_red
+                else "home" if away_red > home_red
+                else None
+            )
+            cur.execute("""
+                UPDATE red_card_advantage_watch
+                SET home_red=?, away_red=?, advantaged_side=?,
+                    detected_at=?, sent=0
+                WHERE fixture_id=?
+            """, (home_red, away_red, advantaged_side, now, fixture_id))
+            cur.execute(
+                "DELETE FROM red_card_advantage_samples WHERE fixture_id=?",
+                (fixture_id,),
+            )
+            print(
+                f"RED CARD DETECTED | fixture={fixture_id} | "
+                f"home_red={home_red} | away_red={away_red} | "
+                f"advantage={advantaged_side}",
+                flush=True,
+            )
+        else:
+            cur.execute("""
+                UPDATE red_card_advantage_watch
+                SET home_red=?, away_red=?
+                WHERE fixture_id=?
+            """, (home_red, away_red, fixture_id))
+
+        cur.execute("""
+            SELECT advantaged_side, detected_at, sent
+            FROM red_card_advantage_watch WHERE fixture_id=?
+        """, (fixture_id,))
+        watch = cur.fetchone()
+        if not watch or not watch[0] or watch[1] is None or int(watch[2] or 0):
+            conn.commit()
+            conn.close()
+            return None
+
+        advantaged_side, detected_at, sent = watch
+
+        # Save a cumulative-stat snapshot on every minute, including the
+        # first observation of the red card, so a true five-minute baseline
+        # exists when the rolling window becomes ready.
+        cur.execute("""
+            INSERT OR IGNORE INTO red_card_advantage_samples
+                (fixture_id, captured_at, home_danger, away_danger,
+                 home_shots, away_shots, home_xg, away_xg)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            fixture_id, now, home_danger, away_danger,
+            home_shots, away_shots, home_xg, away_xg,
+        ))
+
+        if now - float(detected_at) < 300:
+            conn.commit()
+            conn.close()
+            return None
+
+        cur.execute("""
+            SELECT home_danger, away_danger, home_shots, away_shots,
+                   home_xg, away_xg
+            FROM red_card_advantage_samples
+            WHERE fixture_id=? AND captured_at<=? AND captured_at>=?
+            ORDER BY ABS(captured_at-?) ASC LIMIT 1
+        """, (fixture_id, now - 300, float(detected_at), now - 300))
+        baseline = cur.fetchone()
+        conn.commit()
+        conn.close()
+
+        if not baseline:
+            return None
+
+        if advantaged_side == "home":
+            dangerous_delta = max(0.0, home_danger - float(baseline[0]))
+            shots_delta = max(0.0, home_shots - float(baseline[2]))
+            xg_delta = max(0.0, home_xg - float(baseline[4]))
+            market = "🎯 NEXT GOAL HOME"
+            attacking_team = home_team
+        else:
+            dangerous_delta = max(0.0, away_danger - float(baseline[1]))
+            shots_delta = max(0.0, away_shots - float(baseline[3]))
+            xg_delta = max(0.0, away_xg - float(baseline[5]))
+            market = "🎯 NEXT GOAL AWAY"
+            attacking_team = away_team
+
+        # Red-card pressure rule (rolling five minutes):
+        # Do not make Dangerous Attacks mandatory because this API field is
+        # missing/inconsistent in some competitions. Strong shot volume or
+        # xG growth can independently confirm sustained pressure.
+        pressure_score = (
+            dangerous_delta * 0.75
+            + shots_delta * 3.0
+            + xg_delta * 25.0
+        )
+        pressure_evidence = (
+            dangerous_delta >= 4.0
+            or shots_delta >= 2.0
+            or xg_delta >= 0.10
+        )
+        if not pressure_evidence or pressure_score < 7.5:
+            print(
+                f"RED CARD WATCH | fixture={fixture_id} | "
+                f"side={advantaged_side} | 5m_dangerous={dangerous_delta:.1f} | "
+                f"5m_shots={shots_delta:.1f} | 5m_xg={xg_delta:.2f} | "
+                f"pressure={pressure_score:.1f} | waiting",
+                flush=True,
+            )
+            return None
+
+        rule_score = round(min(
+            90.0,
+            86.0
+            + min(1.5, max(0.0, dangerous_delta - 5.0) * 0.15)
+            + min(1.5, max(0.0, pressure_score - 8.0) * 0.08)
+        ), 1)
+        print(
+            f"RED CARD NEXT GOAL CANDIDATE | fixture={fixture_id} | "
+            f"team={attacking_team} | 5m_dangerous={dangerous_delta:.1f} | "
+            f"pressure={pressure_score:.1f} | score={rule_score}",
+            flush=True,
+        )
+        return (market, rule_score, minute, rule_score, "RED_CARD_ADVANTAGE")
+
+    except Exception as exc:
+        print("RED CARD WATCH ERROR:", fixture_id, repr(exc), flush=True)
+        return None
+
+
+# =========================================================
 # LIVE ANALYSIS
 # =========================================================
 
 def analyze_live_match(fixture):
+    """
+    LIVE-only signal engine. Every market is qualified from team-level
+    deltas over a rolling fifteen-minute window, with a separate last-five-
+    minute activity confirmation. Cumulative totals are not signal evidence.
+    """
+    red_card_signal = None
     try:
-        fixture_id = fixture["fixture"]["id"]
-        minute = fixture["fixture"]["status"].get("elapsed") or 0
-
-        if minute < 25 or minute > 90:
-            return None
-
+        fixture_id = int(fixture["fixture"]["id"])
+        minute = int(fixture["fixture"]["status"].get("elapsed") or 0)
         home_team = fixture["teams"]["home"]["name"]
         away_team = fixture["teams"]["away"]["name"]
         country = fixture["league"].get("country", "")
-
         league_name = fixture["league"].get("name", "")
         check_text = f"{country} {league_name} {home_team} {away_team}".lower()
         blocked_live = [
-            "reserve", "reserves", "women", "woman", "female",
-            "ladies", "femenina", "feminine", "feminin", "femminile",
-            "frauen", "damen", "feminino",
-            "u17", "u18", "u19", "u20", "u21", "u22", "u23",
-            "russia", "belarus"
+            "reserve", "reserves", "u17", "u18", "u19", "u20", "u21",
+            "u22", "u23", "russia", "belarus",
         ]
-
-        if country in ["Russia", "Belarus"]:
-            return None
-
-        if any(word in check_text for word in blocked_live):
-            print("LIVE BLOCKED MATCH:", home_team, away_team, league_name)
-            return None
-
-        if home_team.strip().lower().endswith((" w", " women", " ladies")):
-            return None
-        if away_team.strip().lower().endswith((" w", " women", " ladies")):
-            return None
+        if country in ("Russia", "Belarus") or any(x in check_text for x in blocked_live):
+            return []
 
         stats = get_statistics(fixture_id)
+        if not isinstance(stats, list) or len(stats) < 2:
+            return []
+        home_stats, away_stats = stats[0], stats[1]
 
-        print("LIVE STATS:", fixture_id, len(stats))
-
-        if len(stats) < 2:
-            return None
-
-        home_stats = stats[0]
-        away_stats = stats[1]
-
-        home = fixture["goals"].get("home", 0) or 0
-        away = fixture["goals"].get("away", 0) or 0
-        total = home + away
-        goal_diff = abs(home - away)
-
-        home_red = extract(home_stats, "Red Cards")
-        away_red = extract(away_stats, "Red Cards")
-        home_shots_on = extract(home_stats, "Shots on Goal")
-        away_shots_on = extract(away_stats, "Shots on Goal")
-        home_total_shots = extract(home_stats, "Total Shots")
-        away_total_shots = extract(away_stats, "Total Shots")
-        home_corners = extract(home_stats, "Corner Kicks")
-        away_corners = extract(away_stats, "Corner Kicks")
-        home_fouls = extract(home_stats, "Fouls")
-        away_fouls = extract(away_stats, "Fouls")
-        home_yellow = extract(home_stats, "Yellow Cards")
-        away_yellow = extract(away_stats, "Yellow Cards")
-        home_xg = extract(home_stats, "Expected Goals")
-        away_xg = extract(away_stats, "Expected Goals")
-
-        home_pressure = calculate_pressure(home_stats)
-        away_pressure = calculate_pressure(away_stats)
-
-        home_form = get_team_form(
-            fixture["teams"]["home"]["id"],
-            venue="home"
+        # Dedicated red-card advantage monitor runs before ordinary LIVE gates.
+        red_card_signal = monitor_red_card_advantage(
+            fixture_id, minute, home_team, away_team, home_stats, away_stats
         )
-        away_form = get_team_form(
-            fixture["teams"]["away"]["id"],
-            venue="away"
+        if minute < 20 or minute > 90:
+            return [red_card_signal] if red_card_signal else []
+
+        home_score = fixture["goals"].get("home") or 0
+        away_score = fixture["goals"].get("away") or 0
+        goal_diff = abs(home_score - away_score)
+
+        def _stat_present(team_stats, name):
+            wanted = name.strip().lower()
+            return any(
+                str(item.get("type") or "").strip().lower() == wanted
+                and item.get("value") not in (None, "")
+                for item in (team_stats or {}).get("statistics", [])
+                if isinstance(item, dict)
+            )
+
+        # Require only the core counters used as the basis for rolling
+        # pressure. Dangerous Attacks is optional because API-Football does
+        # not provide it consistently across competitions. Missing values are
+        # treated as unavailable/zero by extract(), without blocking the match.
+        core_stats_complete = all(
+            _stat_present(side, name)
+            for side in (home_stats, away_stats)
+            for name in ("Total Shots", "Shots on Goal", "Corner Kicks")
+        )
+        if not core_stats_complete:
+            print(
+                f"LIVE HOLD | fixture={fixture_id} | reason=missing essential shots/corners",
+                flush=True,
+            )
+            return [red_card_signal] if red_card_signal else []
+
+        dynamics_stats = {
+            "home": {
+                "total shots": extract(home_stats, "Total Shots"),
+                "shots on goal": extract(home_stats, "Shots on Goal"),
+                "dangerous attacks": extract(home_stats, "Dangerous Attacks"),
+                "expected goals": extract(home_stats, "Expected Goals"),
+                "corner kicks": extract(home_stats, "Corner Kicks"),
+                "fouls": extract(home_stats, "Fouls"),
+                "yellow cards": extract(home_stats, "Yellow Cards"),
+                "red cards": extract(home_stats, "Red Cards"),
+            },
+            "away": {
+                "total shots": extract(away_stats, "Total Shots"),
+                "shots on goal": extract(away_stats, "Shots on Goal"),
+                "dangerous attacks": extract(away_stats, "Dangerous Attacks"),
+                "expected goals": extract(away_stats, "Expected Goals"),
+                "corner kicks": extract(away_stats, "Corner Kicks"),
+                "fouls": extract(away_stats, "Fouls"),
+                "yellow cards": extract(away_stats, "Yellow Cards"),
+                "red cards": extract(away_stats, "Red Cards"),
+            },
+        }
+        record_live_snapshot(
+            fixture_id, minute, dynamics_stats, home_score, away_score
+        )
+        dynamics = evaluate_match_dynamics(
+            fixture_id, minute, dynamics_stats, home_score, away_score
         )
 
-        # Small form adjustment. Live statistics remain the main signal.
-        if home_form:
-            form_bonus = (
-                home_form["form_pct"] * 0.40
-                + home_form["recent_form_pct"] * 0.30
-                + home_form["unbeaten_pct"] * 0.20
-                + (home_form["avg_scored"] * 100 / 3) * 0.10
+        window_minutes = float(dynamics.get("window_minutes") or 0.0)
+        last5_window = float(dynamics.get("last5_window_minutes") or 0.0)
+        if (
+            dynamics.get("ready") is not True
+            or window_minutes < 14.5
+            or window_minutes > 15.5
+            or dynamics.get("last5_ready") is not True
+            or last5_window < 4.5
+            or last5_window > 5.5
+        ):
+            print(
+                f"LIVE HOLD | fixture={fixture_id} | minute={minute} | "
+                f"reason=need_15m_window_and_5m_confirmation | "
+                f"window={window_minutes:.1f}m | last5={last5_window:.1f}m",
+                flush=True,
             )
-            home_pressure += min(12, round(form_bonus / 10))
+            return [red_card_signal] if red_card_signal else []
 
-        if away_form:
-            form_bonus = (
-                away_form["form_pct"] * 0.40
-                + away_form["recent_form_pct"] * 0.30
-                + away_form["unbeaten_pct"] * 0.20
-                + (away_form["avg_scored"] * 100 / 3) * 0.10
+        home = dynamics.get("home_deltas") or {}
+        away = dynamics.get("away_deltas") or {}
+        required = ("shots", "shots_on", "dangerous", "xg", "corners", "fouls", "yellow", "red")
+        if any(key not in home or key not in away for key in required):
+            print(f"LIVE HOLD | fixture={fixture_id} | reason=missing rolling deltas", flush=True)
+            return [red_card_signal] if red_card_signal else []
+
+        def _v(side, key):
+            try:
+                return max(0.0, float(side.get(key) or 0.0))
+            except (TypeError, ValueError):
+                return 0.0
+
+        h = {key: _v(home, key) for key in required}
+        a = {key: _v(away, key) for key in required}
+        combined = {key: h[key] + a[key] for key in required}
+
+        last5_home = dynamics.get("last5_home_deltas") or {}
+        last5_away = dynamics.get("last5_away_deltas") or {}
+        if any(key not in last5_home or key not in last5_away for key in required):
+            print(f"LIVE HOLD | fixture={fixture_id} | reason=missing last5 confirmation", flush=True)
+            return [red_card_signal] if red_card_signal else []
+        h5 = {key: _v(last5_home, key) for key in required}
+        a5 = {key: _v(last5_away, key) for key in required}
+        combined5 = {key: h5[key] + a5[key] for key in required}
+
+        def _pressure(values):
+            # Pressure is built only from events accumulated in the rolling fifteen-minute window.
+            return (
+                values["shots"] * 5.0
+                + values["shots_on"] * 10.0
+                + values["dangerous"] * 1.0
+                + values["corners"] * 8.0
+                + values["xg"] * 20.0
             )
-            away_pressure += min(12, round(form_bonus / 10))
 
-        # xG adjustment.
-        if home_xg >= 1.5:
-            home_pressure += 8
-        elif home_xg >= 0.9:
-            home_pressure += 4
-
-        if away_xg >= 1.5:
-            away_pressure += 8
-        elif away_xg >= 0.9:
-            away_pressure += 4
-
-        # Red cards strongly change the game state.
-        if home_red > away_red:
-            home_pressure -= 25
-            away_pressure += 15
-        elif away_red > home_red:
-            away_pressure -= 25
-            home_pressure += 15
-
-        # Team leading comfortably often reduces attacking urgency.
-        if goal_diff >= 2 and minute >= 60:
-            if home > away:
-                home_pressure -= 8
-                away_pressure += 5
-            else:
-                away_pressure -= 8
-                home_pressure += 5
-
-        home_pressure = max(0, min(100, home_pressure))
-        away_pressure = max(0, min(100, away_pressure))
-
+        home_pressure = _pressure(h)
+        away_pressure = _pressure(a)
+        home_pressure_5 = _pressure(h5)
+        away_pressure_5 = _pressure(a5)
+        total_pressure = home_pressure + away_pressure
+        pressure_gap = abs(home_pressure - away_pressure)
         best_pressure = max(home_pressure, away_pressure)
-        pressure_diff = abs(home_pressure - away_pressure)
-        total_shots_on = home_shots_on + away_shots_on
-        total_shots = home_total_shots + away_total_shots
-        total_corners = home_corners + away_corners
-        total_fouls = home_fouls + away_fouls
-        total_cards = home_yellow + away_yellow
+        recent_attack = float(dynamics.get("attack_index") or 0.0)
+        score_changed = dynamics.get("score_changed_in_window") is True
+        red_in_window = combined["red"] > 0
+
+        # We do not have event timestamps for every stat delta. Therefore,
+        # if a goal happened anywhere in this fifteen-minute sample, do not use
+        # that same sample to justify another-goal prediction.
+        goal_activity_ok = not score_changed
+
+        signals = [red_card_signal] if red_card_signal else []
+
+        def _add(market, quality_score, minimum=87.0):
+            # Rule-based score, not a calibrated probability. Corners/cards
+            # use a slightly lower floor because their evidence gates are separate.
+            quality_score = round(max(0.0, min(90.0, float(quality_score))), 1)
+            if quality_score >= minimum:
+                signals.append((market, quality_score, minute, quality_score))
+
+        # 1) NEXT GOAL HOME / AWAY — require sustained directional pressure
+        # over 15 minutes AND fresh attacking evidence in the last five.
+        if 25 <= minute <= 78 and goal_activity_ok:
+            home_support = sum((
+                h["shots_on"] >= 1,
+                h["xg"] >= 0.08,
+                h["corners"] >= 1,
+                h["dangerous"] >= 8,
+            ))
+            home_fresh_support = (
+                h5["shots"] >= 2
+                and (
+                    h5["shots_on"] >= 1
+                    or h5["dangerous"] >= 5
+                    or h5["corners"] >= 1
+                )
+                and home_pressure_5 >= away_pressure_5 + 5
+                and home_pressure_5 >= 14
+            )
+            if (
+                h["shots"] >= 9
+                and h["shots_on"] >= 3
+                and home_pressure >= 62
+                and home_pressure >= away_pressure + 34
+                and home_support >= 3
+                and home_fresh_support
+                and not (goal_diff >= 3 and (home_pressure < 55 or home_pressure < away_pressure + 15))
+            ):
+                p = 81 + min(5, max(0, home_pressure - 36) * 0.08) + min(3, h["shots_on"] * 1.2) + min(1, max(0, home_pressure - away_pressure - 12) * 0.04)
+                _add("🎯 NEXT GOAL HOME", p)
+
+            away_support = sum((
+                a["shots_on"] >= 1,
+                a["xg"] >= 0.08,
+                a["corners"] >= 1,
+                a["dangerous"] >= 8,
+            ))
+            away_fresh_support = (
+                a5["shots"] >= 2
+                and (
+                    a5["shots_on"] >= 1
+                    or a5["dangerous"] >= 5
+                    or a5["corners"] >= 1
+                )
+                and away_pressure_5 >= home_pressure_5 + 4
+                and away_pressure_5 >= 10
+            )
+            if (
+                a["shots"] >= 9
+                and a["shots_on"] >= 4
+                and away_pressure >= 68
+                and away_pressure >= home_pressure + 40
+                and away_support >= 3
+                and away_fresh_support
+                and a5["shots"] >= 2
+                and away_pressure_5 >= home_pressure_5 + 6
+                and away_pressure_5 >= 16
+                and not (goal_diff >= 3 and (away_pressure < 60 or away_pressure < home_pressure + 20))
+            ):
+                p = 81 + min(5, max(0, away_pressure - 36) * 0.08) + min(3, a["shots_on"] * 1.2) + min(1, max(0, away_pressure - home_pressure - 12) * 0.04)
+                _add("🎯 NEXT GOAL AWAY", p)
+
+        # 2) OVER 0.5 FIRST-HALF GOALS — tightened after the supplied
+        # results: require stronger total pressure AND a fresh last-five-minute
+        # goal threat, not just older activity inside the 15m window.
+        if 20 <= minute <= 40 and goal_activity_ok and not red_in_window:
+            first_half_support = sum((
+                combined["dangerous"] >= 12,
+                combined["xg"] >= 0.22,
+                combined["corners"] >= 3,
+                best_pressure >= 32,
+            ))
+            recent_goal_threat = (
+                combined5["shots"] >= 2
+                and (
+                    combined5["shots_on"] >= 1
+                    or combined5["xg"] >= 0.07
+                    or combined5["dangerous"] >= 6
+                )
+            )
+            if (
+                combined["shots"] >= 5
+                and combined["shots_on"] >= 2
+                and total_pressure >= 48
+                and first_half_support >= 3
+                and recent_goal_threat
+                and combined5["shots"] >= 2
+            ):
+                p = 82 + min(5, total_pressure * 0.07) + min(3, combined["shots_on"] * 0.8)
+                _add("⚽ OVER 0.5 FIRST HALF GOALS (GOAL BEFORE HALF-TIME)", p)
+
+        # 3) UNDER 0.5 FIRST-HALF GOALS — intentionally conservative:
+        # both teams must be quiet across the complete rolling window.
+        if 29 <= minute <= 36 and not red_in_window:
+            if (
+                combined["shots"] <= 2
+                and combined["shots_on"] == 0
+                and combined["dangerous"] <= 7
+                and combined["xg"] <= 0.07
+                and combined["corners"] <= 1
+                and not score_changed
+                and dynamics.get("cooling") is True
+            ):
+                _add("⚽ UNDER 0.5 FIRST HALF GOALS (NO MORE GOALS BEFORE HT)", 86, minimum=86)
+
+        # 4) FIRST HALF OVER 1.5 CORNERS — require a corner in the last
+        # five minutes plus stronger 15m pressure to avoid stale corner bursts.
+        if 29 <= minute <= 38 and goal_diff <= 2:
+            recent_corner_pressure = _pressure(combined5)
+            if (
+                combined["corners"] >= 4
+                and combined5["corners"] >= 1
+                and combined["shots"] >= 3
+                and (combined["dangerous"] >= 11 or combined["shots_on"] >= 2)
+                and total_pressure >= 42
+                and recent_corner_pressure >= 13
+            ):
+                if betano_live_market_available(fixture_id, "FH_CORNERS") is True:
+                    p = 81 + min(5, combined["corners"] * 1.2) + min(3, total_pressure * 0.04)
+                    _add("🚩 FIRST HALF OVER 1.5 CORNERS", p, minimum=85.5)
+
+        # 5) OVER 1.5 NEXT CARDS — require a high foul/card rate over 15m
+        # and proof that the disciplinary tempo is still active in the last 5m.
+        recent_cards = combined["yellow"] + combined["red"]
+        recent_cards_5 = combined5["yellow"] + combined5["red"]
+        if 70 <= minute <= 78 and goal_diff <= 2:
+            card_activity = (
+                combined["fouls"] >= 5
+                and recent_cards >= 1
+                and combined5["fouls"] >= 1
+                and recent_cards_5 >= 1
+            )
+            if card_activity:
+                p = 82.1 + min(5, combined["fouls"] * 0.22) + min(4, recent_cards * 1.3)
+                if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
+                    _add("🟨 OVER 1.5 NEXT CARDS", p, minimum=85.5)
+
+        # 6) OVER 1.5 REMAINING GOALS — requires multiple clear attacking
+        # indicators, but not every statistic to cross a separate high threshold.
+        if 25 <= minute <= 60 and goal_activity_ok and not red_in_window:
+            remaining_support = sum((
+                combined["dangerous"] >= 20,
+                combined["xg"] >= 0.40,
+                combined["corners"] >= 3,
+                best_pressure >= 36,
+            ))
+            if (
+                combined["shots"] >= 8
+                and combined["shots_on"] >= 4
+                and total_pressure >= 72
+                and combined5["shots"] >= 3
+                and (combined5["shots_on"] >= 1 or combined5["dangerous"] >= 7 or combined5["xg"] >= 0.10)
+                and remaining_support >= 3
+                and not (goal_diff >= 3 and total_pressure < 80)
+            ):
+                # The stricter entry thresholds now align with the shared
+                # score floor: minimum qualifying values produce score 86.
+                p = 81 + min(5, total_pressure * 0.04) + min(3, combined["shots_on"] * 0.5)
+                _add("🚀 OVER 1.5 REMAINING GOALS", p)
+
+        # 7) OVER 1.5 NEXT CORNERS — require recent corner activity
+        # and a modestly higher pressure floor without over-filtering.
+        if 72 <= minute <= 78 and goal_diff <= 2:
+            if (
+                combined["corners"] >= 4
+                and combined5["corners"] >= 1
+                and combined["shots"] >= 5
+                and (combined["dangerous"] >= 10 or combined["shots_on"] >= 2)
+                and total_pressure >= 42
+            ):
+                if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
+                    p = 81 + min(5, combined["corners"] * 1.5) + min(3, total_pressure * 0.04)
+                    _add("🚩 OVER 1.5 NEXT CORNERS", p, minimum=86.5)
+
+        # 8) UNDER 0.5 REMAINING GOALS — keep a strict cooling requirement.
+        if 70 <= minute <= 80:
+            if (
+                combined["shots"] <= 1
+                and combined["shots_on"] == 0
+                and combined["dangerous"] <= 5
+                and combined["xg"] <= 0.03
+                and combined["corners"] <= 1
+                and combined5["shots"] == 0
+                and combined5["shots_on"] == 0
+                and combined5["dangerous"] <= 1
+                and combined5["xg"] <= 0.01
+                and combined5["corners"] == 0
+                and not score_changed
+                and dynamics.get("cooling") is True
+            ):
+                _add("⚽ UNDER 0.5 GOALS (NO MORE GOALS)", 86, minimum=86)
+
+        # 9) LATE GOAL — require a fresh last-five-minute threat and
+        # at least three independent supporting indicators.
+        if 75 <= minute <= 85 and goal_activity_ok and not red_in_window and goal_diff <= 1:
+            late_support = sum((
+                combined["dangerous"] >= 15,
+                combined["xg"] >= 0.25,
+                combined["corners"] >= 3,
+                total_pressure >= 45,
+            ))
+            recent_late_threat = (
+                combined5["shots"] >= 2
+                and (
+                    combined5["shots_on"] >= 1
+                    or combined5["corners"] >= 1
+                    or combined5["dangerous"] >= 7
+                )
+            )
+            if (
+                combined["shots"] >= 6
+                and combined["shots_on"] >= 3
+                and late_support >= 3
+                and recent_late_threat
+            ):
+                p = 81 + min(5, total_pressure * 0.05) + min(3, combined["shots_on"] * 1.0)
+                _add("🔥 LATE GOAL", p)
 
         print(
-            "LIVE ENGINE:", home_team, away_team,
-            "MIN=", minute,
-            "SCORE=", home, away,
-            "PRESS=", home_pressure, away_pressure,
-            "SOT=", home_shots_on, away_shots_on,
-            "SHOTS=", home_total_shots, away_total_shots,
-            "CORNERS=", home_corners, away_corners,
-            "XG=", home_xg, away_xg,
-            "CARDS=", total_cards,
-            "FOULS=", total_fouls
+            f"LIVE 15M | {home_team} vs {away_team} | minute={minute} | "
+            f"window={window_minutes:.1f}m | H={h} | A={a} | "
+            f"pressure={home_pressure:.1f}:{away_pressure:.1f} | "
+            f"score_changed={score_changed} | signals={len(signals)}",
+            flush=True,
         )
-
-        # =========================================================
-        # FIRST HALF OVER 1.5 CORNERS
-        # =========================================================
-        if 20 <= minute <= 40:
-            fh_corner_probability = 54
-            fh_corner_probability += max(0, best_pressure - 65) * 0.8
-            fh_corner_probability += min(10, total_shots * 0.5)
-            fh_corner_probability += min(8, total_corners * 1.2)
-            fh_corner_probability = round(min(95, fh_corner_probability), 1)
-
-            if (
-                best_pressure >= 76
-                and total_shots >= 6
-                and total_corners >= 3
-                and fh_corner_probability >= 66
-            ):
-                if not betano_live_market_available(fixture_id, "FH_CORNERS"):
-                    print("SKIP FH CORNERS - MARKET NOT AVAILABLE:", fixture_id)
-                else:
-                    return (
-                        "🚩 FIRST HALF OVER 1.5 CORNERS",
-                    fh_corner_probability,
-                    minute,
-                    fh_corner_probability
-                )
-
-        # =========================================================
-        # OVER 1.5 NEXT CARDS
-        # =========================================================
-        card_probability = calculate_card_pressure(
-            minute,
-            home_fouls,
-            away_fouls,
-            home_yellow,
-            away_yellow,
-            home_red,
-            away_red,
-            home_pressure,
-            away_pressure
-        )
-
-        if goal_diff <= 1:
-            card_probability += 2
-        if home == away:
-            card_probability += 1
-        if minute >= 70:
-            card_probability += 4
-        if total_fouls >= 30:
-            card_probability += 5
-        if total_cards >= 4:
-            card_probability += 6
-
-        card_probability = min(95, card_probability)
-
-        print("CARD CHECK:", minute, card_probability, total_cards, total_fouls)
-
-        if (
-            65 <= minute <= 78
-            and card_probability >= 76
-            and total_cards >= 4
-            and total_fouls >= 18
-            and goal_diff <= 2
-        ):
-            if not betano_live_market_available(fixture_id, "NEXT_CARDS"):
-                print("SKIP NEXT CARDS - MARKET NOT AVAILABLE:", fixture_id)
-            else:
-                return (
-                    "🟨 OVER 1.5 NEXT CARDS",
-                card_probability,
-                minute,
-                card_probability
-            )
-
-        # =========================================================
-        # FAST NEXT GOAL - 25 TO 40
-        # =========================================================
-        if 25 <= minute <= 40 and total >= 1:
-            fast_goal_probability = 44
-            fast_goal_probability += max(0, best_pressure - 65) * 0.65
-            fast_goal_probability += min(12, total_shots_on * 1.5)
-            fast_goal_probability += min(6, total_corners)
-            fast_goal_probability += min(8, total * 2)
-            fast_goal_probability += min(8, pressure_diff * 0.25)
-            fast_goal_probability = round(min(95, fast_goal_probability), 1)
-
-            if (
-                best_pressure >= 52
-                and total_shots_on >= 3
-                and pressure_diff >= 4
-                and fast_goal_probability >= 54
-            ):
-                if (
-                    home_pressure >= away_pressure + 6
-                    and home_shots_on >= away_shots_on
-                ):
-                    return (
-                        "🎯 NEXT GOAL HOME",
-                        fast_goal_probability,
-                        minute,
-                        fast_goal_probability
-                    )
-
-                if (
-                    away_pressure >= home_pressure + 6
-                    and away_shots_on >= home_shots_on
-                ):
-                    return (
-                        "🎯 NEXT GOAL AWAY",
-                        fast_goal_probability,
-                        minute,
-                        fast_goal_probability
-                    )
-
-        # =========================================================
-        # NORMAL NEXT GOAL - 41 TO 74
-        # =========================================================
-        if 41 <= minute <= 76:
-            normal_goal_probability = 78
-            normal_goal_probability += max(0, best_pressure - 67) * 0.70
-            normal_goal_probability += min(14, total_shots_on * 1.4)
-            normal_goal_probability += min(7, total_corners * 0.7)
-            normal_goal_probability += min(8, pressure_diff * 0.25)
-            normal_goal_probability += min(6, (home_xg + away_xg) * 2)
-            normal_goal_probability = round(min(95, normal_goal_probability), 1)
-
-            print("NORMAL NEXT GOAL:", normal_goal_probability, pressure_diff)
-
-            if (
-                best_pressure >= 86
-                and total_shots_on >= 12
-                and pressure_diff >= 25
-                and normal_goal_probability >= 85
-            ):
-                if (
-                    home_pressure >= away_pressure + 14
-                    and home_shots_on >= away_shots_on
-                ):
-                    return (
-                        "🎯 NEXT GOAL HOME",
-                        normal_goal_probability,
-                        minute,
-                        normal_goal_probability
-                    )
-
-                if (
-                    away_pressure >= home_pressure + 14
-                    and away_shots_on >= home_shots_on
-                ):
-                    return (
-                        "🎯 NEXT GOAL AWAY",
-                        normal_goal_probability,
-                        minute,
-                        normal_goal_probability
-                    )
-
-        # =========================================================
-        # OVER 1.5 REMAINING GOALS
-        # =========================================================
-        remaining_probability = 45
-        remaining_probability += max(0, best_pressure - 55) * 0.55
-        remaining_probability += min(15, total_shots_on * 1.4)
-        remaining_probability += min(8, total_corners * 0.7)
-        remaining_probability += min(10, (home_xg + away_xg) * 2.2)
-        if total >= 2:
-            remaining_probability += 4
-        remaining_probability = round(min(95, remaining_probability), 1)
-
-        print("OVER15 REMAINING CHECK:", minute, remaining_probability)
-
-        if (
-            25 <= minute <= 65
-            and best_pressure >= 58
-            and total_shots_on >= 4
-            and total_shots >= 7
-            and (home_xg + away_xg) >= 1.4
-            and remaining_probability >= 60
-            and total <= 1
-        ):
-            return (
-                "🚀 OVER 1.5 REMAINING GOALS",
-                remaining_probability,
-                minute,
-                remaining_probability
-            )
-
-        # =========================================================
-        # OVER 1.5 NEXT CORNERS
-        # =========================================================
-        corner_probability = 70
-        corner_probability += max(0, best_pressure - 60) * 0.55
-        corner_probability += min(14, total_corners * 1.2)
-        corner_probability += min(12, total_shots * 0.45)
-        corner_probability += min(6, total_shots_on * 0.6)
-        corner_probability = round(min(95, corner_probability), 1)
-
-        print("CORNER CHECK:", minute, corner_probability, total_corners, total_shots)
-
-        if (
-            65 <= minute <= 76
-            and total_corners >= 10
-            and total_shots >= 16
-            and best_pressure >= 70
-            and corner_probability >= 77
-            and total_corners <= 11
-        ):
-            if not betano_live_market_available(fixture_id, "NEXT_CORNERS"):
-                print("SKIP NEXT CORNERS - MARKET NOT AVAILABLE:", fixture_id)
-            else:
-                return (
-                    "🚩 OVER 1.5 NEXT CORNERS",
-                corner_probability,
-                minute,
-                corner_probability
-            )
-
-        # =========================================================
-        # LATE GOAL
-        # =========================================================
-        if 75 <= minute <= 88:
-            late_goal_probability = 41
-            late_goal_probability += max(0, best_pressure - 60) * 0.65
-            late_goal_probability += min(15, total_shots_on * 1.3)
-            late_goal_probability += min(8, total_corners * 0.6)
-            late_goal_probability += min(10, (home_xg + away_xg) * 2)
-
-            if goal_diff <= 1:
-                late_goal_probability += 4
-
-            late_goal_probability = round(min(95, late_goal_probability), 1)
-
-            print("LATE GOAL CHECK:", minute, late_goal_probability)
-
-            if (
-                best_pressure >= 54
-                and total_shots_on >= 3
-                and total_shots >= 7
-                and total_corners >= 4
-                and (home_xg + away_xg) >= 1.2
-                and late_goal_probability >= 60
-            ):
-                return (
-                    "🔥 LATE GOAL",
-                    late_goal_probability,
-                    minute,
-                    late_goal_probability
-                )
-
-        return None
+        return signals
 
     except Exception as e:
-        print("LIVE ANALYSIS ERROR:", repr(e))
-        return None
+        print("LIVE ANALYSIS ERROR:", repr(e), flush=True)
+        return [red_card_signal] if red_card_signal else []
 
-
-# =========================================================    
-# REST & FATIGUE ENGINE                                        
-# =========================================================    
 
 def calculate_rest_fatigue(                                    
     games                                                       
@@ -3875,7 +4466,7 @@ def analyze_prematch_match(match):
     try:
 
         fixture_id = match["fixture"]["id"]
-        match_odds = get_match_odds(
+        match_odds = get_prematch_match_odds(
             fixture_id
         )
 
@@ -6121,27 +6712,27 @@ def analyze_prematch_match(match):
         if (
             not goal_match                       
             and                                
-            home_score >= 86
+            home_score >= 76
             and
-            away_form["clean_sheet_pct"] <= 35        
+            away_form["clean_sheet_pct"] <= 33      
             and
             home_odds_ok
             and
-            home_form["unbeaten_pct"] >= 70
+            home_form["unbeaten_pct"] >= 68
             and
-            home_form["wins"] >= 5 
+            home_form["wins"] >= 4 
             and                         
             home_form["losses"] <= 1     
             and                        
             home_form["draws"] <= 2   
             and                         
-            home_edge >= 5.0                 
+            home_edge >= 4.0                 
             and
-            form_gap >= 25
+            form_gap >= 2.3
             and
-            recent_gap >= 18
+            recent_gap >= 14
             and
-            home_form["recent_form_pct"] >= 65                                                        
+            home_form["recent_form_pct"] >= 62                                                      
             and                                   
             home_form["avg_scored"] >= 1.60
             and
@@ -6179,7 +6770,7 @@ def analyze_prematch_match(match):
             and
             away_form["recent_avg_conceded"] >= 0.80      
             and
-            home_probability >= 86
+            home_probability >= 76
             and
             home_balance_ok 
             and
@@ -8255,11 +8846,11 @@ def analyze_prematch_match(match):
         if (
             not goal_match                        
             and                                
-            away_score >= 74
+            away_score >= 68
             and
             away_odds_ok
             and
-            away_form["unbeaten_pct"] >=66
+            away_form["unbeaten_pct"] >=64
             and
             away_form["wins"] >= 3
             and                          
@@ -8269,13 +8860,13 @@ def analyze_prematch_match(match):
             and                        
             away_edge >= 4              
             and
-            away_score_gap >= 12
+            away_score_gap >= 9
             and
-            away_gap >= 15
+            away_gap >= 12
             and
-            recent_away_gap >= 10
+            recent_away_gap >= 9
             and                         
-            away_form["recent_form_pct"] >= 63     
+            away_form["recent_form_pct"] >= 60    
             and
             away_form["avg_scored"] >= 1.60
             and
@@ -8313,7 +8904,7 @@ def analyze_prematch_match(match):
             and                                   
             home_form["recent_avg_conceded"] >= 0.80     
             and
-            away_probability >= 72
+            away_probability >= 68
             and
             away_balance_ok         
             and
@@ -8393,7 +8984,7 @@ def analyze_prematch_match(match):
         elif over_prob >= 72:
              over_quality += 1
 
-        if expected_goals >= 3.70:
+        if expected_goals >= 3.60:
             over_quality += 2
         elif expected_goals >= 3.00:
             over_quality += 1
@@ -8422,12 +9013,12 @@ def analyze_prematch_match(match):
 
         over_signal = False
         if (
-            over_prob >= 82
-            and over_conf >= 76
-            and expected_goals >= 3.90
-            and over_quality >= 7        
-            and home_form["avg_scored"] >= 1.40         
-            and away_form["avg_scored"] >= 1.20
+            over_prob >= 74
+            and over_conf >= 68
+            and expected_goals >= 3.20
+            and over_quality >= 4
+            and home_form["avg_scored"] >= 1.30
+            and away_form["avg_scored"] >= 1.10
         ):
             signals.append((
                 "⚽ OVER 2.5",
@@ -8465,9 +9056,9 @@ def analyze_prematch_match(match):
         elif btts_prob >= 64:
             btts_quality += 1
 
-        if expected_goals >= 3.10:
+        if expected_goals >= 3.50:
             btts_quality += 2
-        elif expected_goals >= 2.70:
+        elif expected_goals >= 2.80:
             btts_quality += 1
 
         if min(home_form["scored_pct"], away_form["scored_pct"]) >= 75:
@@ -8504,11 +9095,11 @@ def analyze_prematch_match(match):
         )
 
         if (
-            btts_prob >= 78
-            and btts_conf >= 76
-            and expected_goals >= 2.80
-            and min(home_form["scored_pct"], away_form["scored_pct"]) >= 63
-            and btts_quality >= 7
+            btts_prob >= 72
+            and btts_conf >= 70
+            and expected_goals >= 2.90
+            and min(home_form["scored_pct"], away_form["scored_pct"]) >= 60
+            and btts_quality >= 3.5
         ):
             signals.append((
                 "💎 BTTS",
@@ -8540,7 +9131,7 @@ def analyze_prematch_match(match):
         home_over15_quality = 0
         if home_over15_probability >= 62:
             home_over15_quality += 2
-        elif home_over15_probability >= 62:
+        elif home_over15_probability >= 58:
             home_over15_quality += 1
         if home_form["avg_scored"] >= 1.80:
             home_over15_quality += 1
@@ -8567,10 +9158,10 @@ def analyze_prematch_match(match):
 
         home_over15_signal = False
         if (
-            home_score >= 78
-            and home_over15_probability >= 70
-            and expected_goals >= 2.90
-            and home_over15_quality >= 4
+            home_score >= 66
+            and home_over15_probability >= 64
+            and expected_goals >= 2.50
+            and home_over15_quality >= 3
         ):
             signals.append((
                 "🏠 HOME OVER 1.5",
@@ -8582,7 +9173,7 @@ def analyze_prematch_match(match):
         away_over15_quality = 0
         if away_over15_probability >= 62:
             away_over15_quality += 2
-        elif away_over15_probability >= 62:
+        elif away_over15_probability >= 58:
             away_over15_quality += 1
         if away_form["avg_scored"] >= 1.80:
             away_over15_quality += 1
@@ -8609,10 +9200,10 @@ def analyze_prematch_match(match):
 
         away_over15_signal = False
         if (
-            away_score >= 76
-            and away_over15_probability >= 66
-            and expected_goals >= 2.60
-            and away_over15_quality >= 4
+            away_score >= 66
+            and away_over15_probability >= 62
+            and expected_goals >= 2.50
+            and away_over15_quality >= 3
         ):
             signals.append((
                 "✈️ AWAY OVER 1.5",
@@ -8627,7 +9218,7 @@ def analyze_prematch_match(match):
         under_prob = 100 - over_prob
         under_quality = 0
 
-        if under_prob >= 82:
+        if under_prob >= 80:
             under_quality += 2
         elif under_prob >= 64:
             under_quality += 1
@@ -8660,9 +9251,9 @@ def analyze_prematch_match(match):
         )
 
         if (
-            under_prob >= 84
+            under_prob >= 70
             and expected_goals <= 1.80
-            and under_quality >= 7
+            and under_quality >= 4
             and home_form["avg_scored"] <= 1.40
             and away_form["avg_scored"] <= 1.40    
             and home_form["recent_avg_scored"] <= 1.20
@@ -8723,9 +9314,9 @@ def analyze_prematch_match(match):
         )
 
         if (
-            over35_prob >= 70
-            and expected_goals >= 3.5
-            and over35_quality >= 5
+            over35_prob >= 62
+            and expected_goals >= 3.4
+            and over35_quality >= 4.0
         ):
             signals.append((
                 "🚀 OVER 3.5",
@@ -8784,7 +9375,7 @@ def send_prematch_signal(
 ):                                
 
     message = f"""               
-🔥 PREMATCH V3
+🔥 PREMATCH V4
 
 🏆 {home} vs {away}
 
@@ -8852,14 +9443,15 @@ def send_prematch_signal(
 # =========================================================
 
 TIPSTER_RULES = {
-    "HOME WIN":      (74.0, 80.0, 1.35, 2.80, 2.0),
-    "AWAY WIN":      (74.0, 80.0, 1.40, 3.20, 2.0),
-    "OVER 2.5":      (73.0, 78.0, 1.40, 2.50, 2.0),
-    "BTTS":          (72.0, 78.0, 1.40, 2.50, 2.0),
-    "UNDER 2.5":     (72.0, 78.0, 1.40, 2.60, 2.0),
-    "HOME OVER 1.5": (73.0, 78.0, 1.35, 2.70, 2.0),
-    "AWAY OVER 1.5": (73.0, 78.0, 1.40, 3.00, 2.0),
-    "OVER 3.5":      (74.0, 80.0, 1.55, 3.20, 2.0),
+    # PREMATCH-only quality gate: stricter probability/confidence and price edge.
+    "HOME WIN":      (76.0, 82.0, 1.35, 2.80, 4.0),
+    "AWAY WIN":      (76.0, 82.0, 1.40, 3.20, 4.0),
+    "OVER 2.5":      (74.0, 76.0, 1.40, 2.50, 3.0),
+    "BTTS":          (72.0, 76.0, 1.40, 2.50, 3.0),
+    "UNDER 2.5":     (75.0, 80.0, 1.40, 2.60, 4.0),
+    "HOME OVER 1.5": (75.0, 80.0, 1.35, 2.70, 4.0),
+    "AWAY OVER 1.5": (75.0, 80.0, 1.40, 3.00, 4.0),
+    "OVER 3.5":      (76.0, 82.0, 1.55, 3.20, 4.0),
 }
 
 def tipster_market_key(market):
@@ -8897,6 +9489,12 @@ def tipster_final_gate(market, probability, confidence, odd):
         key, (74.0, 80.0, 1.40, 3.00, 2.0)
     )
     edge, ev = tipster_price_metrics(p, o)
+
+    # PREMATCH integrity guard: only reject extreme model-vs-market gaps.
+    # Smaller gaps are not enough by themselves to prove the model is wrong;
+    # probability calibration must be assessed against historical results.
+    if edge > 12.0:
+        return False, edge, ev, "MODEL_MARKET_GAP"
 
     if p < min_p:
         return False, edge, ev, "LOW_PROB"
@@ -8995,7 +9593,7 @@ def prematch_loop():
 
         fixture_id = match["fixture"]["id"]
 
-        match_odds = get_match_odds(
+        match_odds = get_prematch_match_odds(
             fixture_id
         )
 
@@ -9115,10 +9713,10 @@ def prematch_loop():
             ):
                 odds_text = str(over35_odd)
 
-            # Never send a prematch recommendation without the actual
-            # Betano price for that exact market.
+            # Never send a PREMATCH recommendation without an actual
+            # API-Football bookmaker price for that exact market.
             if odds_text == "-":
-                print("SKIP NO BETANO ODDS:", home, away, market)
+                print("SKIP NO PREMATCH ODDS:", home, away, market)
                 continue
 
             all_signals.append(                               
@@ -9176,7 +9774,7 @@ def prematch_loop():
             fixture_id                      
         )                                   
 
-        if len(top_signals) >= 10:           
+        if len(top_signals) >= 5:           
             break                           
 
     for (
@@ -9248,155 +9846,85 @@ def prematch_loop():
 # =========================================================
 
 def live_loop():
+    now = datetime.now(TZ)
+    today = now.strftime("%Y-%m-%d")
+
+    conn = sqlite3.connect("v3_ai.db")
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT COUNT(*) FROM live_signal_log_multi WHERE signal_date = ?",
+        (today,),
+    )
+    sent_today = int(cur.fetchone()[0] or 0)
+    cur.execute(
+        "SELECT fixture_id, market FROM live_signal_log_multi WHERE signal_date = ?",
+        (today,),
+    )
+    already_sent = {(int(row[0]), str(row[1])) for row in cur.fetchall()}
+    conn.close()
 
     matches = get_live_matches()
+    print(
+        f"LIVE SCAN | matches={len(matches)} | sent_today={sent_today} "
+        "| rolling_window=15m | prematch=OFF",
+        flush=True,
+    )
 
-    print(f"Live matches: {len(matches)}")
-
-    print("LIVE SCAN START")
-
+    candidates = []
     for match in matches:
+        fixture_id = int(match["fixture"]["id"])
+        signals = analyze_live_match(match) or []
+        for signal in signals:
+            if not isinstance(signal, (tuple, list)) or len(signal) < 4:
+                continue
+            market = str(signal[0])
+            if (fixture_id, market) in already_sent:
+                continue
 
-        signal = analyze_live_match(
-            match
-        )
+            confidence = float(signal[1] or 0.0)
+            probability = float(signal[3] or 0.0)
+            quality_score = probability * 0.60 + confidence * 0.40
 
-        if not signal:
-            continue
+            # The analyzer has already applied the market-specific fifteen-minute
+            # gates. This is a final common quality floor, not a daily quota.
+            if (
+                quality_score < 84.0
+                or probability < 84.0
+                or confidence < 84.0
+            ):
+                print(
+                    "LIVE QUALITY REJECT:",
+                    match["teams"]["home"]["name"], "vs",
+                    match["teams"]["away"]["name"], market,
+                    f"quality={quality_score:.1f}",
+                    f"probability={probability:.1f}",
+                    flush=True,
+                )
+                continue
 
-        fixture_id = match["fixture"]["id"]
+            candidates.append(
+                (quality_score, probability, confidence, match, signal)
+            )
+            # Prevent duplicate candidates for the same market in this scan.
+            already_sent.add((fixture_id, market))
 
-        home_goals = match["goals"]["home"] or 0
-        away_goals = match["goals"]["away"] or 0
+    candidates.sort(
+        key=lambda item: (item[0], item[1], item[2]),
+        reverse=True,
+    )
 
-        key = (
-            f"live_{fixture_id}_"
-            f"{home_goals}_{away_goals}_"
-            f"{signal[0]}"
-        )
-
-        if key in sent_live:
-            continue
-
-        sent_live[key] = time.time()
-
+    for quality_score, probability, confidence, match, signal in candidates:
+        fixture_id = int(match["fixture"]["id"])
         home = match["teams"]["home"]["name"]
         away = match["teams"]["away"]["name"]
-
-        home_goals = (
-            match["goals"]["home"] or 0
-        )
-
-        away_goals = (
-            match["goals"]["away"] or 0
-        )
-
+        country = match["league"].get("country", "")
+        league = match["league"].get("name", "")
         minute = signal[2]
+        home_goals = match["goals"].get("home") or 0
+        away_goals = match["goals"].get("away") or 0
+        market = str(signal[0])
 
-        goal_probability = signal[3]
-        
-        stats = get_statistics(
-            fixture_id
-        )
-
-        home_pressure = 0
-        away_pressure = 0
-
-        home_shots = 0
-        away_shots = 0 
-
-        home_corners = 0
-        away_corners = 0
-        
-        home_xg = 0            
-        away_xg = 0            
-
-        if len(stats) >= 2:
-
-            home_pressure = calculate_pressure(
-                stats[0]
-            )
-
-            away_pressure = calculate_pressure(
-                stats[1]
-            )
-
-
-            home_form = get_team_form(     
-                match["teams"]["home"]["id"],
-                venue="home"              
-            )                            
-
-            away_form = get_team_form(     
-                match["teams"]["away"]["id"],
-                venue="away"              
-            )                             
-
-            home_shots = extract(
-                stats[0],
-                "Shots on Goal"
-            )
-
-            away_shots = extract(
-                stats[1],
-                "Shots on Goal"
-            )
-
-            home_corners = extract(
-                stats[0],
-                "Corner Kicks"
-            )
-
-            away_corners = extract(
-                stats[1],
-                "Corner Kicks"
-            )           
-        
-        country = match["league"]["country"]      
-        league = match["league"]["name"]         
-
-        odds_text = "-"                          
-
-        match_odds = get_match_odds(              
-
-            fixture_id                           
-        )                                         
-
-        home_odd = None                           
-        away_odd = None                           
-
-        if match_odds:                            
-            home_odd = match_odds[0]              
-            away_odd = match_odds[2]              
-     
-        if (                                   
-            home_odd is not None               
-            or                                 
-            away_odd is not None               
-        ):                                      
-        
-            if "HOME" in signal[0]:            
-        
-                odds_text = str(               
-        
-                    home_odd                   
-        
-                )                              
-        
-            elif "AWAY" in signal[0]:           
-        
-                odds_text = str(               
-        
-                    away_odd                    
-        
-                )                              
-
-                                               
-
-        send_telegram(                            
-
-            f"""                                
-🔥 LIVE SIGNAL
+        message = f"""🔥 LIVE SIGNAL
 
 🏆 {home} vs {away}
 
@@ -9404,52 +9932,117 @@ def live_loop():
 🏟 {league}
 
 📊 Score:
-{match["goals"]["home"] or 0} - {match["goals"]["away"] or 0}
+{home_goals} - {away_goals}
 
 ⏱ Minute: {minute}
 
-🔥{signal[0]}🔥
+🔥{market}🔥
 
 💰 Odds:
-{odds_text}
+N/A (LIVE odds not used)
 
-💎 Confidence: {signal[1]}%
+🎯 Rule score:
+{probability}/90
 
-🎯 Goal Probability:
-{goal_probability}%
+ℹ️ Rule-based score, not a calibrated probability.
+
+📈 Activity window: last 15 minutes (last 5m confirmed)
 """
-)          
-         
-if __name__ == "__main__":                         
 
-    print("MAIN V3 STARTED")                      
+        sent_ok = send_telegram(message)
+        if not sent_ok:
+            continue
 
-    init_database()                               
+        if len(signal) > 4 and signal[4] == "RED_CARD_ADVANTAGE":
+            watch_conn = sqlite3.connect("v3_ai.db", timeout=10)
+            try:
+                watch_conn.execute(
+                    "UPDATE red_card_advantage_watch SET sent=1 WHERE fixture_id=?",
+                    (fixture_id,),
+                )
+                watch_conn.commit()
+            finally:
+                watch_conn.close()
 
-    last_prematch_scan = 0                         
+        sent_at = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+        conn = sqlite3.connect("v3_ai.db")
+        cur = conn.cursor()
+        try:
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO live_signal_log_multi
+                    (
+                        fixture_id, market, signal_date, sent_at,
+                        minute, home_goals_at_signal, away_goals_at_signal,
+                        rule_score
+                    )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fixture_id, market, today, sent_at,
+                    int(minute or 0), int(home_goals), int(away_goals),
+                    float(probability),
+                ),
+            )
+            conn.commit()
+            if cur.rowcount == 1:
+                sent_today += 1
+                print(
+                    "LIVE SIGNAL SENT:",
+                    home, "vs", away, market,
+                    f"quality={quality_score:.1f}",
+                    f"daily_count={sent_today}",
+                    flush=True,
+                )
+        finally:
+            conn.close()
 
-    while True:                                    
+def _live_worker_loop():
+    """Run LIVE independently on a fixed 60-second start-to-start cadence."""
+    print(f"LIVE WORKER STARTED | interval={LIVE_SCAN_INTERVAL}s", flush=True)
+    while True:
+        scan_started = time.time()
+        try:
+            live_loop()
+        except Exception:
+            logging.exception("LIVE WORKER ERROR")
 
-        if (                                       
-            time.time()                            
-            -                                     
-            last_prematch_scan                     
-            >=                                    
-            900                                   
-        ):                                         
-
-            check_prematch_results()               
-
-            market_roi_report()                    
-
-            prematch_loop()                        
-
-            last_prematch_scan = (                
-                time.time()                        
-            )                                      
-
-        live_loop()                               
-
-        time.sleep(300) 
+        elapsed = time.time() - scan_started
+        time.sleep(max(0.0, LIVE_SCAN_INTERVAL - elapsed))
 
 
+def _prematch_worker_loop():
+    """Run PREMATCH independently on its configured hourly cadence."""
+    print(
+        f"PREMATCH WORKER STARTED | interval={PREMATCH_SCAN_INTERVAL}s",
+        flush=True,
+    )
+    while True:
+        scan_started = time.time()
+        try:
+            prematch_loop()
+        except Exception:
+            logging.exception("PREMATCH WORKER ERROR")
+
+        elapsed = time.time() - scan_started
+        time.sleep(max(0.0, PREMATCH_SCAN_INTERVAL - elapsed))
+
+
+if __name__ == "__main__":
+    print(
+        f"MAIN V3 | LIVE ONLY ({LIVE_SCAN_INTERVAL}s) | PREMATCH OFF",
+        flush=True,
+    )
+    init_database()
+
+    live_worker = threading.Thread(
+        target=_live_worker_loop,
+        name="live-scanner-worker",
+        daemon=True,
+    )
+    live_worker.start()
+
+    # PREMATCH functions and settings remain in the file, but no
+    # PREMATCH worker is started. Only LIVE scanning runs.
+    while True:
+        time.sleep(3600)
