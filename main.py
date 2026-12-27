@@ -10304,84 +10304,104 @@ def live_hedge_scan(matches):
                 + total_corners * 0.5
             )
 
-            market_data = get_live_hedge_odds(fixture_id)
-            market_key = f"{period}|0.5"
-            market = (market_data or {}).get(market_key)
-            if not market or market.get("period") != period:
-                continue
-            sides = market.get("sides") or {}
+            market_data = get_live_hedge_odds(fixture_id) or {}
 
             conn = sqlite3.connect("v3_ai.db", timeout=10)
             try:
-                row = conn.execute("""
-                    SELECT id, first_selection, first_odd, second_selection,
-                           second_odd, status
+                pending = conn.execute("""
+                    SELECT id, market_key, first_selection, first_odd,
+                           second_selection, second_odd, status
                     FROM live_hedge_pairs
-                    WHERE fixture_id=? AND signal_date=? AND market_key=?
-                """, (fixture_id, today, market_key)).fetchone()
+                    WHERE fixture_id=? AND signal_date=?
+                      AND status='WAITING_SECOND'
+                    ORDER BY id LIMIT 1
+                """, (fixture_id, today)).fetchone()
 
-                if row is None:
-                    # Do not start a second hedge period for the same match/day.
-                    already_started = conn.execute("""
-                        SELECT 1 FROM live_hedge_pairs
-                        WHERE fixture_id=? AND signal_date=? LIMIT 1
-                    """, (fixture_id, today)).fetchone()
-                    if already_started:
+                if pending:
+                    pair_id, pending_key, first_selection, first_odd, second_selection, second_odd, status = pending
+                    pending_market = market_data.get(pending_key)
+                    if pending_market:
+                        over_details = (pending_market.get("sides") or {}).get("OVER")
+                        if over_details:
+                            over_odd = float(over_details.get("odd") or 0)
+                            if over_odd >= LIVE_HEDGE_MIN_ODD:
+                                candidates.append({
+                                    "kind": "SECOND",
+                                    "activity": activity_score,
+                                    "fixture_id": fixture_id,
+                                    "pair_id": pair_id,
+                                    "period": pending_market.get("period"),
+                                    "line": float(pending_market.get("line")),
+                                    "market": pending_market,
+                                    "over_odd": over_odd,
+                                    "first_odd": float(first_odd),
+                                    "first_selection": first_selection,
+                                    "provider": str(over_details.get("provider") or pending_market.get("provider") or "API-Football LIVE odds"),
+                                    "minute": minute,
+                                    "home_goals": home_goals,
+                                    "away_goals": away_goals,
+                                    "home_team": home_team,
+                                    "away_team": away_team,
+                                })
+                    continue
+
+                already_started = conn.execute("""
+                    SELECT 1 FROM live_hedge_pairs
+                    WHERE fixture_id=? AND signal_date=? LIMIT 1
+                """, (fixture_id, today)).fetchone()
+                if already_started:
+                    continue
+
+                eligible_markets = []
+                for candidate_key, candidate in market_data.items():
+                    if candidate.get("period") != period:
                         continue
-
-                    under_details = sides.get("UNDER")
+                    try:
+                        candidate_line = float(candidate.get("line"))
+                    except (TypeError, ValueError):
+                        continue
+                    if candidate_line <= 0 or abs(candidate_line * 2 - round(candidate_line * 2)) > 1e-8:
+                        continue
+                    under_details = (candidate.get("sides") or {}).get("UNDER")
                     if not under_details:
                         continue
                     under_odd = float(under_details.get("odd") or 0)
-                    if not (LIVE_HEDGE_MIN_ODD <= under_odd <= LIVE_HEDGE_MAX_ODD):
+                    if under_odd < LIVE_HEDGE_MIN_ODD:
                         continue
+                    eligible_markets.append((
+                        under_odd - LIVE_HEDGE_MIN_ODD,
+                        abs(candidate_line - 1.5),
+                        candidate_line,
+                        candidate_key,
+                        candidate,
+                        under_details,
+                    ))
 
-                    candidates.append({
-                        "kind": "FIRST",
-                        "activity": activity_score,
-                        "fixture_id": fixture_id,
-                        "market_key": market_key,
-                        "period": period,
-                        "market": market,
-                        "under_odd": under_odd,
-                        "provider": str(under_details.get("provider") or market.get("provider") or "API-Football LIVE odds"),
-                        "minute": minute,
-                        "home_goals": home_goals,
-                        "away_goals": away_goals,
-                        "home_team": home_team,
-                        "away_team": away_team,
-                        "country": country,
-                        "league": league,
-                    })
-                else:
-                    pair_id, first_selection, first_odd, second_selection, second_odd, status = row
-                    if status != "WAITING_SECOND" or second_selection:
-                        continue
-                    over_details = sides.get("OVER")
-                    if not over_details:
-                        continue
-                    over_odd = float(over_details.get("odd") or 0)
-                    if not (LIVE_HEDGE_MIN_ODD <= over_odd <= LIVE_HEDGE_MAX_ODD):
-                        continue
-                    candidates.append({
-                        "kind": "SECOND",
-                        "activity": activity_score,
-                        "fixture_id": fixture_id,
-                        "pair_id": pair_id,
-                        "period": period,
-                        "market": market,
-                        "over_odd": over_odd,
-                        "first_odd": float(first_odd),
-                        "first_selection": first_selection,
-                        "provider": str(over_details.get("provider") or market.get("provider") or "API-Football LIVE odds"),
-                        "minute": minute,
-                        "home_goals": home_goals,
-                        "away_goals": away_goals,
-                        "home_team": home_team,
-                        "away_team": away_team,
-                    })
-            finally:
-                conn.close()
+                if not eligible_markets:
+                    continue
+                eligible_markets.sort(key=lambda item: (item[0], item[1], item[2]))
+                _, _, selected_line, market_key, market, under_details = eligible_markets[0]
+                under_odd = float(under_details.get("odd") or 0)
+
+                candidates.append({
+                    "kind": "FIRST",
+                    "activity": activity_score,
+                    "fixture_id": fixture_id,
+                    "market_key": market_key,
+                    "period": period,
+                    "line": selected_line,
+                    "market": market,
+                    "under_odd": under_odd,
+                    "provider": str(under_details.get("provider") or market.get("provider") or "API-Football LIVE odds"),
+                    "minute": minute,
+                    "home_goals": home_goals,
+                    "away_goals": away_goals,
+                    "home_team": home_team,
+                    "away_team": away_team,
+                    "country": country,
+                    "league": league,
+                })
+
 
         candidates.sort(key=lambda item: (item["activity"], item["fixture_id"]))
         sent_this_scan = 0
