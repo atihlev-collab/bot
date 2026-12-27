@@ -10263,7 +10263,7 @@ def live_hedge_scan(matches):
             # narrow; the second leg is not restricted to those entry windows.
             # This experiment is ONLY first-half UNDER/OVER 0.5.
             # Do not impose a fixed entry minute: wait for the required price
-            # while the score remains 0-0 and the first half is in progress.
+            # while the first half is in progress.
             if match_status == "1H" and 1 <= minute <= 45:
                 period = "FIRST_HALF"
                 period_goals = home_goals + away_goals
