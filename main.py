@@ -1369,6 +1369,43 @@ def calculate_card_pressure(
 # RED-CARD ADVANTAGE WATCH
 # =========================================================
 
+def get_red_cards_from_events(fixture_id, home_team, away_team):
+    """Fallback red-card detection from API-Football fixture events."""
+    try:
+        response = requests.get(
+            f"{BASE_URL}/fixtures/events",
+            headers=HEADERS,
+            params={"fixture": fixture_id},
+            timeout=10,
+        ).json().get("response", [])
+        home_name = str(home_team or "").strip().casefold()
+        away_name = str(away_team or "").strip().casefold()
+        home_red = 0
+        away_red = 0
+        for event in response if isinstance(response, list) else []:
+            if not isinstance(event, dict):
+                continue
+            event_type = str(event.get("type") or "").strip().casefold()
+            detail = str(event.get("detail") or "").strip().casefold()
+            is_red = (
+                "red card" in detail
+                or "second yellow" in detail
+                or "2nd yellow" in detail
+            )
+            if event_type != "card" or not is_red:
+                continue
+            team = event.get("team") or {}
+            team_name = str(team.get("name") or "").strip().casefold()
+            if team_name and team_name == home_name:
+                home_red += 1
+            elif team_name and team_name == away_name:
+                away_red += 1
+        return home_red, away_red
+    except Exception as exc:
+        print("RED CARD EVENTS FALLBACK ERROR:", fixture_id, repr(exc), flush=True)
+        return 0, 0
+
+
 def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
                                home_stats, away_stats):
     """
@@ -1384,6 +1421,14 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
 
         home_red = int(extract(home_stats, "Red Cards") or 0)
         away_red = int(extract(away_stats, "Red Cards") or 0)
+        # Stats are preferred; fixture events are the fallback when the
+        # competition/provider does not populate the Red Cards statistic.
+        if home_red + away_red == 0:
+            event_home_red, event_away_red = get_red_cards_from_events(
+                fixture_id, home_team, away_team
+            )
+            home_red = max(home_red, event_home_red)
+            away_red = max(away_red, event_away_red)
         home_danger = float(extract(home_stats, "Dangerous Attacks") or 0)
         away_danger = float(extract(away_stats, "Dangerous Attacks") or 0)
         home_shots = float(extract(home_stats, "Total Shots") or 0)
