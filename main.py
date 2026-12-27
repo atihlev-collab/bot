@@ -10184,7 +10184,7 @@ def settle_live_hedge_pairs(live_fixture_ids):
 
 
 def live_hedge_scan(matches):
-    """Low-activity 0-0 UNDER 0.5 experiment; max three Telegram alerts per scan."""
+    """Low-activity UNDER 0.5 for either half; one market per fixture/day."""
     if not LIVE_HEDGE_ENABLED:
         return
 
@@ -10208,13 +10208,33 @@ def live_hedge_scan(matches):
                 continue
 
             minute = int(((fixture.get("status") or {}).get("elapsed")) or 0)
-            if not (25 <= minute <= 65):
-                continue
-
             goals = match.get("goals") or {}
             home_goals = int(goals.get("home") or 0)
             away_goals = int(goals.get("away") or 0)
-            if home_goals != 0 or away_goals != 0:
+            score = match.get("score") or {}
+            halftime = score.get("halftime") or {}
+            ht_home, ht_away = halftime.get("home"), halftime.get("away")
+
+            # First-half market: only before the break, with 0-0 so far.
+            if 25 <= minute <= 42 and home_goals == 0 and away_goals == 0:
+                period = "FIRST_HALF"
+                period_goals = 0
+            # Second-half market: only after 55', and only if no second-half
+            # goal has been scored. Require an actual halftime score.
+            elif (
+                55 <= minute <= 75
+                and ht_home is not None and ht_away is not None
+                and home_goals == int(ht_home)
+                and away_goals == int(ht_away)
+            ):
+                period = "SECOND_HALF"
+                period_goals = (
+                    home_goals + away_goals - int(ht_home) - int(ht_away)
+                )
+            else:
+                continue
+
+            if period_goals != 0:
                 continue
 
             teams = match.get("teams") or {}
@@ -10226,7 +10246,7 @@ def live_hedge_scan(matches):
                 continue
             home_stats, away_stats = stats[0], stats[1]
 
-            # Do not interpret missing statistics as zero activity.
+            # Do not treat missing core statistics as zero activity.
             def has_stat(team_stats, wanted):
                 wanted = str(wanted).strip().lower()
                 return any(
@@ -10245,6 +10265,8 @@ def live_hedge_scan(matches):
                 print("LIVE HEDGE REJECT: incomplete stats", fixture_id, flush=True)
                 continue
 
+            # API-Football fixture statistics are cumulative for the match.
+            # Using them for both halves is intentionally conservative.
             total_shots = (
                 float(extract(home_stats, "Total Shots") or 0)
                 + float(extract(away_stats, "Total Shots") or 0)
@@ -10266,8 +10288,6 @@ def live_hedge_scan(matches):
                 + float(extract(away_stats, "Red Cards") or 0)
             )
 
-            # Conservative low-activity filter. Missing red-card fields are
-            # treated as zero, while missing core stats above reject the match.
             if (
                 total_shots > 8
                 or shots_on > 2
@@ -10285,9 +10305,9 @@ def live_hedge_scan(matches):
             )
 
             market_data = get_live_hedge_odds(fixture_id)
-            market_key = "FULL_TIME|0.5"
+            market_key = f"{period}|0.5"
             market = (market_data or {}).get(market_key)
-            if not market or market.get("period") != "FULL_TIME":
+            if not market or market.get("period") != period:
                 continue
             sides = market.get("sides") or {}
 
@@ -10301,6 +10321,14 @@ def live_hedge_scan(matches):
                 """, (fixture_id, today, market_key)).fetchone()
 
                 if row is None:
+                    # Do not start a second hedge period for the same match/day.
+                    already_started = conn.execute("""
+                        SELECT 1 FROM live_hedge_pairs
+                        WHERE fixture_id=? AND signal_date=? LIMIT 1
+                    """, (fixture_id, today)).fetchone()
+                    if already_started:
+                        continue
+
                     under_details = sides.get("UNDER")
                     if not under_details:
                         continue
@@ -10313,12 +10341,11 @@ def live_hedge_scan(matches):
                         "activity": activity_score,
                         "fixture_id": fixture_id,
                         "market_key": market_key,
+                        "period": period,
                         "market": market,
                         "under_odd": under_odd,
                         "provider": str(under_details.get("provider") or market.get("provider") or "API-Football LIVE odds"),
                         "minute": minute,
-                        "home_goals": home_goals,
-                        "away_goals": away_goals,
                         "home_team": home_team,
                         "away_team": away_team,
                         "country": country,
@@ -10339,22 +10366,19 @@ def live_hedge_scan(matches):
                         "activity": activity_score,
                         "fixture_id": fixture_id,
                         "pair_id": pair_id,
+                        "period": period,
                         "market": market,
                         "over_odd": over_odd,
                         "first_odd": float(first_odd),
                         "first_selection": first_selection,
                         "provider": str(over_details.get("provider") or market.get("provider") or "API-Football LIVE odds"),
                         "minute": minute,
-                        "home_goals": home_goals,
-                        "away_goals": away_goals,
                         "home_team": home_team,
                         "away_team": away_team,
                     })
             finally:
                 conn.close()
 
-        # Quietest fixtures first. Never send more than three hedge alerts
-        # (first or second leg combined) in a single 60-second scan.
         candidates.sort(key=lambda item: (item["activity"], item["fixture_id"]))
         sent_this_scan = 0
         for item in candidates:
@@ -10363,19 +10387,19 @@ def live_hedge_scan(matches):
 
             fixture_id = item["fixture_id"]
             market = item["market"]
+            period_label = "ПЪРВО ПОЛУВРЕМЕ" if item["period"] == "FIRST_HALF" else "ВТОРО ПОЛУВРЕМЕ"
             if item["kind"] == "FIRST":
-                selection = "UNDER"
                 odd = item["under_odd"]
                 message = (
                     f"🧪 LIVE HEDGE — ПЪРВИ СИГНАЛ\\n\\n"
                     f"🏟 {item['home_team']} vs {item['away_team']}\\n"
                     f"🌍 {item['country']} | {item['league']}\\n"
-                    f"⏱ Минута: {item['minute']} | Резултат: 0:0\\n"
-                    f"📊 FULL TIME TOTAL GOALS 0.5\\n"
+                    f"⏱ Минута: {item['minute']} | {period_label}\\n"
+                    f"📊 UNDER 0.5 ГОЛА — {period_label}\\n"
                     f"🎯 Първи залог: UNDER @ {odd:.2f}\\n"
                     f"💶 Виртуална сума: {LIVE_HEDGE_STAKE:.2f}\\n"
-                    f"🔎 Чакаме OVER 0.5 при коефициент ≥ {LIVE_HEDGE_MIN_ODD:.2f}\\n"
-                    f"📉 Ниска активност: {item['activity']:.1f} (удари, точни удари, xG, корнери)\\n"
+                    f"🔎 Чакаме OVER 0.5 за същото полувреме при коефициент ≥ {LIVE_HEDGE_MIN_ODD:.2f}\\n"
+                    f"📉 Ниска активност: {item['activity']:.1f} (статистиката е обща за мача)\\n"
                     f"📡 Източник: {item['provider']}\\n"
                     f"ℹ️ Експериментален сигнал, не гаранция за печалба."
                 )
@@ -10391,19 +10415,22 @@ def live_hedge_scan(matches):
                              first_selection, first_odd, first_minute,
                              first_home_goals, first_away_goals, stake, provider,
                              status, created_at)
-                        VALUES (?, ?, ?, ?, 'FULL_TIME', 0.5, ?, ?, ?, ?,
-                                'UNDER', ?, ?, 0, 0, ?, ?, 'WAITING_SECOND', ?)
+                        VALUES (?, ?, ?, ?, ?, 0.5, ?, ?, ?, ?,
+                                'UNDER', ?, ?, ?, ?, ?, ?, 'WAITING_SECOND', ?)
                     """, (
                         fixture_id, today, item["market_key"],
-                        "FULL TIME TOTAL GOALS", item["home_team"], item["away_team"],
-                        item["country"], item["league"], odd, item["minute"],
+                        f"{period_label} TOTAL GOALS", item["period"],
+                        item["home_team"], item["away_team"], item["country"],
+                        item["league"], odd, item["minute"],
+                        int((match.get("goals") or {}).get("home") or 0),
+                        int((match.get("goals") or {}).get("away") or 0),
                         LIVE_HEDGE_STAKE, item["provider"], sent_at,
                     ))
                     conn.commit()
                 finally:
                     conn.close()
                 sent_this_scan += 1
-                print("LIVE HEDGE UNDER 0.5 SENT:", fixture_id, odd, flush=True)
+                print("LIVE HEDGE UNDER 0.5 SENT:", fixture_id, item["period"], odd, flush=True)
 
             else:
                 first_odd = item["first_odd"]
@@ -10414,7 +10441,7 @@ def live_hedge_scan(matches):
                 message = (
                     f"🧪 LIVE HEDGE — ВТОРИ СИГНАЛ\\n\\n"
                     f"🏟 {item['home_team']} vs {item['away_team']}\\n"
-                    f"📊 FULL TIME TOTAL GOALS 0.5\\n"
+                    f"📊 OVER 0.5 — {period_label}\\n"
                     f"1️⃣ Първи: UNDER @ {first_odd:.2f}\\n"
                     f"2️⃣ Втори: OVER @ {second_odd:.2f}\\n"
                     f"⏱ Минута: {item['minute']}\\n"
@@ -10432,15 +10459,20 @@ def live_hedge_scan(matches):
                     conn.execute("""
                         UPDATE live_hedge_pairs
                         SET second_selection='OVER', second_odd=?, second_minute=?,
-                            second_home_goals=0, second_away_goals=0,
+                            second_home_goals=?, second_away_goals=?,
                             status='PAIRED', paired_at=?
                         WHERE id=? AND status='WAITING_SECOND'
-                    """, (second_odd, item["minute"], paired_at, item["pair_id"]))
+                    """, (
+                        second_odd, item["minute"],
+                        int((match.get("goals") or {}).get("home") or 0),
+                        int((match.get("goals") or {}).get("away") or 0),
+                        paired_at, item["pair_id"],
+                    ))
                     conn.commit()
                 finally:
                     conn.close()
                 sent_this_scan += 1
-                print("LIVE HEDGE OVER 0.5 SENT:", fixture_id, second_odd, flush=True)
+                print("LIVE HEDGE OVER 0.5 SENT:", fixture_id, item["period"], second_odd, flush=True)
 
         settle_live_hedge_pairs(live_ids)
     except Exception as e:
