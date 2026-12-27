@@ -10215,31 +10215,81 @@ def live_hedge_scan(matches):
             halftime = score.get("halftime") or {}
             ht_home, ht_away = halftime.get("home"), halftime.get("away")
 
-            # First-half market: only before the break, with 0-0 so far.
-            if 25 <= minute <= 42 and home_goals == 0 and away_goals == 0:
+            match_status = str((fixture.get("status") or {}).get("short") or "").upper()
+
+            # Keep an already-open pair under observation for the entire
+            # remaining duration of its exact half. Entry windows below remain
+            # narrow; the second leg is not restricted to those entry windows.
+            if match_status == "1H" and 25 <= minute <= 45:
                 period = "FIRST_HALF"
-                period_goals = 0
-            # Second-half market: only after 55', and only if no second-half
-            # goal has been scored. Require an actual halftime score.
+                period_goals = home_goals + away_goals
+                entry_window = 25 <= minute <= 42 and period_goals == 0
             elif (
-                55 <= minute <= 75
+                match_status == "2H"
+                and minute >= 46
                 and ht_home is not None and ht_away is not None
-                and home_goals == int(ht_home)
-                and away_goals == int(ht_away)
             ):
                 period = "SECOND_HALF"
                 period_goals = (
                     home_goals + away_goals - int(ht_home) - int(ht_away)
                 )
+                entry_window = (
+                    55 <= minute <= 75 and period_goals == 0
+                )
             else:
-                continue
-
-            if period_goals != 0:
                 continue
 
             teams = match.get("teams") or {}
             home_team = str((teams.get("home") or {}).get("name") or "Home")
             away_team = str((teams.get("away") or {}).get("name") or "Away")
+
+            # A pending pair takes priority over all new-entry filters.
+            # Look only for OVER at the stored exact line and same half, for
+            # as long as that half is still in progress (including added time).
+            pending_conn = sqlite3.connect("v3_ai.db", timeout=10)
+            try:
+                pending = pending_conn.execute("""
+                    SELECT id, market_key, first_odd
+                    FROM live_hedge_pairs
+                    WHERE fixture_id=? AND signal_date=?
+                      AND status='WAITING_SECOND'
+                    ORDER BY id LIMIT 1
+                """, (fixture_id, today)).fetchone()
+            finally:
+                pending_conn.close()
+
+            if pending:
+                pair_id, pending_key, first_odd = pending
+                market_data = get_live_hedge_odds(fixture_id) or {}
+                pending_market = market_data.get(pending_key)
+                if pending_market and pending_market.get("period") == period:
+                    over_details = (pending_market.get("sides") or {}).get("OVER")
+                    if over_details:
+                        over_odd = float(over_details.get("odd") or 0)
+                        if over_odd >= LIVE_HEDGE_MIN_ODD:
+                            candidates.append({
+                                "kind": "SECOND",
+                                "activity": 0.0,
+                                "fixture_id": fixture_id,
+                                "pair_id": pair_id,
+                                "period": period,
+                                "line": float(pending_market.get("line")),
+                                "market": pending_market,
+                                "over_odd": over_odd,
+                                "first_odd": float(first_odd),
+                                "first_selection": "UNDER",
+                                "provider": str(over_details.get("provider") or pending_market.get("provider") or "API-Football LIVE odds"),
+                                "minute": minute,
+                                "home_goals": home_goals,
+                                "away_goals": away_goals,
+                                "home_team": home_team,
+                                "away_team": away_team,
+                            })
+                continue
+
+            # Only a new first leg must pass the low-activity entry window.
+            if not entry_window or period_goals != 0:
+                continue
 
             stats = get_statistics(fixture_id)
             if not isinstance(stats, list) or len(stats) < 2:
