@@ -10267,7 +10267,10 @@ def live_hedge_scan(matches):
             if match_status == "1H" and 1 <= minute <= 45:
                 period = "FIRST_HALF"
                 period_goals = home_goals + away_goals
-                entry_window = period_goals == 0
+                # Score is NOT an entry condition. The deciding factor is
+                # genuinely low match activity (shots, shots on target, xG,
+                # corners and no red cards), together with the live price.
+                entry_window = True
             else:
                 continue
 
@@ -10320,7 +10323,8 @@ def live_hedge_scan(matches):
                 continue
 
             # Only a new first leg must pass the low-activity entry window.
-            if not entry_window or period_goals != 0:
+            # Do not require 0-0: a goal does not automatically mean high activity.
+            if not entry_window:
                 continue
 
             stats = get_statistics(fixture_id)
