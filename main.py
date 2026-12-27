@@ -38,6 +38,7 @@ TZ = ZoneInfo("Europe/Sofia")
 LIVE_SCAN_INTERVAL = 60  # LIVE scan every minute, start-to-start
 LIVE_HEDGE_ENABLED = True
 LIVE_HEDGE_MIN_ODD = 2.20
+LIVE_HEDGE_MAX_ODD = 4.00
 LIVE_HEDGE_STAKE = 10.0  # virtual units per leg during testing
 PREMATCH_SCAN_INTERVAL = 3600  # PREMATCH scan every hour
 
@@ -10217,13 +10218,56 @@ def live_hedge_scan(matches):
             if not market_data:
                 continue
 
-            for market_key, market in market_data.items():
-                sides = market.get("sides") or {}
-                if "OVER" not in sides or "UNDER" not in sides:
+            # V1 guardrails: one FULL-TIME total-goals line per fixture,
+            # never track a line already reached by the current score.
+            current_total_goals = home_goals + away_goals
+            eligible_markets = []
+            for candidate_key, candidate in market_data.items():
+                if candidate.get("period") != "FULL_TIME":
+                    continue
+                try:
+                    candidate_line = float(candidate.get("line"))
+                except (TypeError, ValueError):
+                    continue
+                if candidate_line <= current_total_goals:
+                    print(
+                        "LIVE HEDGE REJECT SETTLED LINE:",
+                        fixture_id, candidate_key,
+                        "current_goals=", current_total_goals,
+                        flush=True,
+                    )
                     continue
 
-                conn = sqlite3.connect("v3_ai.db", timeout=10)
-                try:
+                candidate_sides = candidate.get("sides") or {}
+                if "OVER" not in candidate_sides or "UNDER" not in candidate_sides:
+                    continue
+                # Reject extreme longshots and malformed/stale prices.
+                valid_sides = {
+                    side: details for side, details in candidate_sides.items()
+                    if LIVE_HEDGE_MIN_ODD <= float(details.get("odd") or 0)
+                    <= LIVE_HEDGE_MAX_ODD
+                }
+                if not valid_sides:
+                    continue
+                eligible_markets.append((
+                    abs(candidate_line - (current_total_goals + 1.5)),
+                    candidate_line,
+                    candidate_key,
+                    candidate,
+                    valid_sides,
+                ))
+
+            if not eligible_markets:
+                continue
+
+            # Prefer the nearest live line to current goals + 1.5; tie-break
+            # toward the lower line to avoid chasing distant totals.
+            eligible_markets.sort(key=lambda item: (item[0], item[1]))
+            _, _, market_key, market, valid_sides = eligible_markets[0]
+            sides = market.get("sides") or {}
+
+            conn = sqlite3.connect("v3_ai.db", timeout=10)
+            try:
                     row = conn.execute("""
                         SELECT id, first_selection, first_odd, second_selection,
                                second_odd, status
@@ -10234,8 +10278,7 @@ def live_hedge_scan(matches):
                     if row is None:
                         eligible = [
                             (selection, details)
-                            for selection, details in sides.items()
-                            if float(details["odd"]) >= LIVE_HEDGE_MIN_ODD
+                            for selection, details in valid_sides.items()
                         ]
                         if not eligible:
                             continue
@@ -10290,11 +10333,11 @@ def live_hedge_scan(matches):
                         continue
 
                     opposite = "UNDER" if first_selection == "OVER" else "OVER"
-                    opposite_details = sides.get(opposite)
+                    opposite_details = valid_sides.get(opposite)
                     if not opposite_details:
                         continue
                     opposite_odd = float(opposite_details["odd"])
-                    if opposite_odd < LIVE_HEDGE_MIN_ODD:
+                    if not (LIVE_HEDGE_MIN_ODD <= opposite_odd <= LIVE_HEDGE_MAX_ODD):
                         continue
 
                     first_odd = float(first_odd)
