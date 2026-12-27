@@ -36,7 +36,7 @@ LIVE_BETS = {}
 TZ = ZoneInfo("Europe/Sofia")
 
 LIVE_SCAN_INTERVAL = 60  # LIVE scan every minute, start-to-start
-LIVE_HEDGE_ENABLED = True
+LIVE_HEDGE_ENABLED = False
 LIVE_HEDGE_MIN_ODD = 2.20
 LIVE_HEDGE_MAX_ODD = 4.00
 LIVE_HEDGE_STAKE = 10.0  # virtual units per leg during testing
