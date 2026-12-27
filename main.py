@@ -10346,6 +10346,8 @@ def live_hedge_scan(matches):
                         "under_odd": under_odd,
                         "provider": str(under_details.get("provider") or market.get("provider") or "API-Football LIVE odds"),
                         "minute": minute,
+                        "home_goals": home_goals,
+                        "away_goals": away_goals,
                         "home_team": home_team,
                         "away_team": away_team,
                         "country": country,
@@ -10373,6 +10375,8 @@ def live_hedge_scan(matches):
                         "first_selection": first_selection,
                         "provider": str(over_details.get("provider") or market.get("provider") or "API-Football LIVE odds"),
                         "minute": minute,
+                        "home_goals": home_goals,
+                        "away_goals": away_goals,
                         "home_team": home_team,
                         "away_team": away_team,
                     })
@@ -10422,8 +10426,8 @@ def live_hedge_scan(matches):
                         f"{period_label} TOTAL GOALS", item["period"],
                         item["home_team"], item["away_team"], item["country"],
                         item["league"], odd, item["minute"],
-                        int((match.get("goals") or {}).get("home") or 0),
-                        int((match.get("goals") or {}).get("away") or 0),
+                        item["home_goals"],
+                        item["away_goals"],
                         LIVE_HEDGE_STAKE, item["provider"], sent_at,
                     ))
                     conn.commit()
@@ -10464,8 +10468,8 @@ def live_hedge_scan(matches):
                         WHERE id=? AND status='WAITING_SECOND'
                     """, (
                         second_odd, item["minute"],
-                        int((match.get("goals") or {}).get("home") or 0),
-                        int((match.get("goals") or {}).get("away") or 0),
+                        item["home_goals"],
+                        item["away_goals"],
                         paired_at, item["pair_id"],
                     ))
                     conn.commit()
