@@ -10490,7 +10490,8 @@ def live_hedge_scan(matches):
                     "country": country,
                     "league": league,
                 })
-
+            finally:
+                conn.close()
 
         candidates.sort(key=lambda item: (item["activity"], item["fixture_id"]))
         sent_this_scan = 0
