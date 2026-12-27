@@ -10593,7 +10593,10 @@ def live_loop():
             if not isinstance(signal, (tuple, list)) or len(signal) < 4:
                 continue
             market = str(signal[0])
-            if (fixture_id, market) in already_sent or fixture_id in sent_fixtures:
+            is_red_card_signal = len(signal) > 4 and signal[4] == "RED_CARD_ADVANTAGE"
+            if (fixture_id, market) in already_sent or (
+                fixture_id in sent_fixtures and not is_red_card_signal
+            ):
                 continue
 
             confidence = float(signal[1] or 0.0)
@@ -10624,7 +10627,10 @@ def live_loop():
             already_sent.add((fixture_id, market))
 
     candidates.sort(
-        key=lambda item: (item[0], item[1], item[2]),
+        key=lambda item: (
+            1 if len(item[4]) > 4 and item[4][4] == "RED_CARD_ADVANTAGE" else 0,
+            item[0], item[1], item[2],
+        ),
         reverse=True,
     )
 
