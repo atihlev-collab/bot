@@ -10225,7 +10225,7 @@ def settle_live_hedge_pairs(live_fixture_ids):
 
 
 def live_hedge_scan(matches):
-    """Low-activity UNDER 0.5 for either half; one market per fixture/day."""
+    """First-half UNDER 0.5 then OVER 0.5, both strictly above 2.20."""
     if not LIVE_HEDGE_ENABLED:
         return
 
@@ -10261,22 +10261,13 @@ def live_hedge_scan(matches):
             # Keep an already-open pair under observation for the entire
             # remaining duration of its exact half. Entry windows below remain
             # narrow; the second leg is not restricted to those entry windows.
-            if match_status == "1H" and 25 <= minute <= 45:
+            # This experiment is ONLY first-half UNDER/OVER 0.5.
+            # Do not impose a fixed entry minute: wait for the required price
+            # while the score remains 0-0 and the first half is in progress.
+            if match_status == "1H" and 1 <= minute <= 45:
                 period = "FIRST_HALF"
                 period_goals = home_goals + away_goals
-                entry_window = 25 <= minute <= 42 and period_goals == 0
-            elif (
-                match_status == "2H"
-                and minute >= 46
-                and ht_home is not None and ht_away is not None
-            ):
-                period = "SECOND_HALF"
-                period_goals = (
-                    home_goals + away_goals - int(ht_home) - int(ht_away)
-                )
-                entry_window = (
-                    55 <= minute <= 75 and period_goals == 0
-                )
+                entry_window = period_goals == 0
             else:
                 continue
 
@@ -10307,7 +10298,7 @@ def live_hedge_scan(matches):
                     over_details = (pending_market.get("sides") or {}).get("OVER")
                     if over_details:
                         over_odd = float(over_details.get("odd") or 0)
-                        if over_odd >= LIVE_HEDGE_MIN_ODD:
+                        if over_odd > LIVE_HEDGE_MIN_ODD:
                             candidates.append({
                                 "kind": "SECOND",
                                 "activity": 0.0,
@@ -10451,13 +10442,13 @@ def live_hedge_scan(matches):
                         candidate_line = float(candidate.get("line"))
                     except (TypeError, ValueError):
                         continue
-                    if candidate_line <= 0 or abs(candidate_line * 2 - round(candidate_line * 2)) > 1e-8:
+                    if abs(candidate_line - 0.5) > 1e-8:
                         continue
                     under_details = (candidate.get("sides") or {}).get("UNDER")
                     if not under_details:
                         continue
                     under_odd = float(under_details.get("odd") or 0)
-                    if under_odd < LIVE_HEDGE_MIN_ODD:
+                    if under_odd <= LIVE_HEDGE_MIN_ODD:
                         continue
                     eligible_markets.append((
                         under_odd - LIVE_HEDGE_MIN_ODD,
@@ -10513,7 +10504,7 @@ def live_hedge_scan(matches):
                     f"📊 UNDER {item['line']:g} ГОЛА — {period_label}\\n"
                     f"🎯 Първи залог: UNDER @ {odd:.2f}\\n"
                     f"💶 Виртуална сума: {LIVE_HEDGE_STAKE:.2f}\\n"
-                    f"🔎 Чакаме OVER {item['line']:g} за същата линия и полувреме при коефициент ≥ {LIVE_HEDGE_MIN_ODD:.2f}\\n"
+                    f"🔎 Чакаме OVER {item['line']:g} за същата линия и полувреме при коефициент > {LIVE_HEDGE_MIN_ODD:.2f}\\n"
                     f"📉 Ниска активност: {item['activity']:.1f} (статистиката е обща за мача)\\n"
                     f"📡 Източник: {item['provider']}\\n"
                     f"ℹ️ Експериментален сигнал, не гаранция за печалба."
