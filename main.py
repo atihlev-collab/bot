@@ -10419,10 +10419,10 @@ def live_hedge_scan(matches):
                     f"🏟 {item['home_team']} vs {item['away_team']}\\n"
                     f"🌍 {item['country']} | {item['league']}\\n"
                     f"⏱ Минута: {item['minute']} | {period_label}\\n"
-                    f"📊 UNDER 0.5 ГОЛА — {period_label}\\n"
+                    f"📊 UNDER {item['line']:g} ГОЛА — {period_label}\\n"
                     f"🎯 Първи залог: UNDER @ {odd:.2f}\\n"
                     f"💶 Виртуална сума: {LIVE_HEDGE_STAKE:.2f}\\n"
-                    f"🔎 Чакаме OVER 0.5 за същото полувреме при коефициент ≥ {LIVE_HEDGE_MIN_ODD:.2f}\\n"
+                    f"🔎 Чакаме OVER {item['line']:g} за същата линия и полувреме при коефициент ≥ {LIVE_HEDGE_MIN_ODD:.2f}\\n"
                     f"📉 Ниска активност: {item['activity']:.1f} (статистиката е обща за мача)\\n"
                     f"📡 Източник: {item['provider']}\\n"
                     f"ℹ️ Експериментален сигнал, не гаранция за печалба."
@@ -10439,12 +10439,12 @@ def live_hedge_scan(matches):
                              first_selection, first_odd, first_minute,
                              first_home_goals, first_away_goals, stake, provider,
                              status, created_at)
-                        VALUES (?, ?, ?, ?, ?, 0.5, ?, ?, ?, ?,
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                                 'UNDER', ?, ?, ?, ?, ?, ?, 'WAITING_SECOND', ?)
                     """, (
                         fixture_id, today, item["market_key"],
                         f"{period_label} TOTAL GOALS", item["period"],
-                        item["home_team"], item["away_team"], item["country"],
+                        item["line"], item["home_team"], item["away_team"], item["country"],
                         item["league"], odd, item["minute"],
                         item["home_goals"],
                         item["away_goals"],
@@ -10454,7 +10454,7 @@ def live_hedge_scan(matches):
                 finally:
                     conn.close()
                 sent_this_scan += 1
-                print("LIVE HEDGE UNDER 0.5 SENT:", fixture_id, item["period"], odd, flush=True)
+                print("LIVE HEDGE UNDER SENT:", fixture_id, item["period"], item["line"], odd, flush=True)
 
             else:
                 first_odd = item["first_odd"]
@@ -10465,7 +10465,7 @@ def live_hedge_scan(matches):
                 message = (
                     f"🧪 LIVE HEDGE — ВТОРИ СИГНАЛ\\n\\n"
                     f"🏟 {item['home_team']} vs {item['away_team']}\\n"
-                    f"📊 OVER 0.5 — {period_label}\\n"
+                    f"📊 OVER {item['line']:g} — {period_label}\\n"
                     f"1️⃣ Първи: UNDER @ {first_odd:.2f}\\n"
                     f"2️⃣ Втори: OVER @ {second_odd:.2f}\\n"
                     f"⏱ Минута: {item['minute']}\\n"
@@ -10496,7 +10496,7 @@ def live_hedge_scan(matches):
                 finally:
                     conn.close()
                 sent_this_scan += 1
-                print("LIVE HEDGE OVER 0.5 SENT:", fixture_id, item["period"], second_odd, flush=True)
+                print("LIVE HEDGE OVER SENT:", fixture_id, item["period"], item["line"], second_odd, flush=True)
 
         settle_live_hedge_pairs(live_ids)
     except Exception as e:
