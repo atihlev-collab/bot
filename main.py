@@ -1857,7 +1857,7 @@ def analyze_live_match(fixture):
                 and foul_team_activity
             )
             if card_foul_activity:
-                p = 82.0 + min(5.0, combined["fouls"] * 0.35) + min(3.0, combined5["fouls"] * 0.4)
+                p = 84.0 + min(5.0, combined["fouls"] * 0.35) + min(3.0, combined5["fouls"] * 0.4)
                 if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
                     _add("🟨 OVER 1.5 NEXT CARDS", p, minimum=88.0)
 
@@ -1904,7 +1904,7 @@ def analyze_live_match(fixture):
                 and total_pressure >= 48
             ):
                 if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
-                    p = 81 + min(5, combined5["corners"] * 1.5 + recent_corner_pressure * 0.08) + min(3, total_pressure * 0.04)
+                    p = 84 + min(5, combined5["corners"] * 1.5 + recent_corner_pressure * 0.08) + min(3, total_pressure * 0.04)
                     _add("🚩 OVER 1.5 NEXT CORNERS", p, minimum=88.0)
 
         # 8) UNDER 0.5 REMAINING GOALS — keep a strict cooling requirement.
@@ -1951,7 +1951,7 @@ def analyze_live_match(fixture):
                 and late_support >= 3
                 and recent_late_threat
             ):
-                p = 81 + min(5, total_pressure * 0.05) + min(3, combined5["shots_on"] * 1.5)
+                p = 84 + min(5, total_pressure * 0.05) + min(3, combined5["shots_on"] * 1.5)
                 _add("🔥 LATE GOAL", p)
 
         print(
