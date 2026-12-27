@@ -1507,12 +1507,13 @@ def monitor_red_card_advantage(fixture_id, minute, home_team, away_team,
             + shots_delta * 3.0
             + xg_delta * 25.0
         )
-        pressure_evidence = (
-            dangerous_delta >= 4.0
-            or shots_delta >= 2.0
-            or xg_delta >= 0.10
-        )
-        if not pressure_evidence or pressure_score < 7.5:
+        # Require at least two independent signs of pressure after the red card.
+        pressure_evidence_count = sum((
+            dangerous_delta >= 5.0,
+            shots_delta >= 3.0,
+            xg_delta >= 0.15,
+        ))
+        if pressure_evidence_count < 2 or pressure_score < 11.0:
             print(
                 f"RED CARD WATCH | fixture={fixture_id} | "
                 f"side={advantaged_side} | 5m_dangerous={dangerous_delta:.1f} | "
@@ -1797,15 +1798,20 @@ def analyze_live_match(fixture):
                 )
             )
             if (
-                combined["shots"] >= 5
-                and combined["shots_on"] >= 2
-                and total_pressure >= 48
-                and first_half_support >= 3
+                combined["shots"] >= 6
+                and combined["shots_on"] >= 3
+                and total_pressure >= 60
+                and first_half_support == 4
                 and recent_goal_threat
-                and combined5["shots"] >= 2
+                and combined5["shots"] >= 3
+                and (
+                    combined5["shots_on"] >= 1
+                    or combined5["xg"] >= 0.10
+                    or combined5["dangerous"] >= 8
+                )
             ):
                 p = 82 + min(5, total_pressure * 0.07) + min(3, combined["shots_on"] * 0.8)
-                _add("⚽ OVER 0.5 FIRST HALF GOALS (GOAL BEFORE HALF-TIME)", p)
+                _add("⚽ OVER 0.5 FIRST HALF GOALS (GOAL BEFORE HALF-TIME)", p, minimum=88.0)
 
         # 3) UNDER 0.5 FIRST-HALF GOALS — intentionally conservative:
         # both teams must be quiet across the complete rolling window.
@@ -1826,16 +1832,16 @@ def analyze_live_match(fixture):
         if 29 <= minute <= 38 and goal_diff <= 2:
             recent_corner_pressure = _pressure(combined5)
             if (
-                combined["corners"] >= 4
-                and combined5["corners"] >= 1
-                and combined["shots"] >= 3
-                and (combined["dangerous"] >= 11 or combined["shots_on"] >= 2)
-                and total_pressure >= 42
-                and recent_corner_pressure >= 13
+                combined["corners"] >= 5
+                and combined5["corners"] >= 2
+                and combined["shots"] >= 4
+                and (combined["dangerous"] >= 14 or combined["shots_on"] >= 3)
+                and total_pressure >= 50
+                and recent_corner_pressure >= 18
             ):
                 if betano_live_market_available(fixture_id, "FH_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.2) + min(3, total_pressure * 0.04)
-                    _add("🚩 FIRST HALF OVER 1.5 CORNERS", p, minimum=85.5)
+                    _add("🚩 FIRST HALF OVER 1.5 CORNERS", p, minimum=88.0)
 
         # 5) OVER 1.5 NEXT CARDS — require a high foul/card rate over 15m
         # and proof that the disciplinary tempo is still active in the last 5m.
@@ -1843,15 +1849,15 @@ def analyze_live_match(fixture):
         recent_cards_5 = combined5["yellow"] + combined5["red"]
         if 70 <= minute <= 78 and goal_diff <= 2:
             card_activity = (
-                combined["fouls"] >= 5
-                and recent_cards >= 1
-                and combined5["fouls"] >= 1
+                combined["fouls"] >= 7
+                and recent_cards >= 2
+                and combined5["fouls"] >= 2
                 and recent_cards_5 >= 1
             )
             if card_activity:
                 p = 82.1 + min(5, combined["fouls"] * 0.22) + min(4, recent_cards * 1.3)
                 if betano_live_market_available(fixture_id, "NEXT_CARDS") is True:
-                    _add("🟨 OVER 1.5 NEXT CARDS", p, minimum=85.5)
+                    _add("🟨 OVER 1.5 NEXT CARDS", p, minimum=88.0)
 
         # 6) OVER 1.5 REMAINING GOALS — requires multiple clear attacking
         # indicators, but not every statistic to cross a separate high threshold.
@@ -1880,15 +1886,15 @@ def analyze_live_match(fixture):
         # and a modestly higher pressure floor without over-filtering.
         if 72 <= minute <= 78 and goal_diff <= 2:
             if (
-                combined["corners"] >= 4
+                combined["corners"] >= 5
                 and combined5["corners"] >= 1
-                and combined["shots"] >= 5
-                and (combined["dangerous"] >= 10 or combined["shots_on"] >= 2)
-                and total_pressure >= 42
+                and combined["shots"] >= 6
+                and (combined["dangerous"] >= 12 or combined["shots_on"] >= 3)
+                and total_pressure >= 48
             ):
                 if betano_live_market_available(fixture_id, "NEXT_CORNERS") is True:
                     p = 81 + min(5, combined["corners"] * 1.5) + min(3, total_pressure * 0.04)
-                    _add("🚩 OVER 1.5 NEXT CORNERS", p, minimum=86.5)
+                    _add("🚩 OVER 1.5 NEXT CORNERS", p, minimum=88.0)
 
         # 8) UNDER 0.5 REMAINING GOALS — keep a strict cooling requirement.
         if 70 <= minute <= 80:
@@ -9860,7 +9866,10 @@ def live_loop():
         "SELECT fixture_id, market FROM live_signal_log_multi WHERE signal_date = ?",
         (today,),
     )
-    already_sent = {(int(row[0]), str(row[1])) for row in cur.fetchall()}
+    sent_rows = cur.fetchall()
+    already_sent = {(int(row[0]), str(row[1])) for row in sent_rows}
+    # One LIVE signal maximum per match per Sofia calendar day.
+    sent_fixtures = {int(row[0]) for row in sent_rows}
     conn.close()
 
     matches = get_live_matches()
@@ -9878,7 +9887,7 @@ def live_loop():
             if not isinstance(signal, (tuple, list)) or len(signal) < 4:
                 continue
             market = str(signal[0])
-            if (fixture_id, market) in already_sent:
+            if (fixture_id, market) in already_sent or fixture_id in sent_fixtures:
                 continue
 
             confidence = float(signal[1] or 0.0)
@@ -9912,6 +9921,15 @@ def live_loop():
         key=lambda item: (item[0], item[1], item[2]),
         reverse=True,
     )
+
+    # If multiple markets qualify in one fixture during the same scan,
+    # retain only its strongest candidate to avoid clustered/duplicate tips.
+    best_by_fixture = {}
+    for item in candidates:
+        candidate_fixture_id = int(item[3]["fixture"]["id"])
+        if candidate_fixture_id not in best_by_fixture:
+            best_by_fixture[candidate_fixture_id] = item
+    candidates = list(best_by_fixture.values())
 
     for quality_score, probability, confidence, match, signal in candidates:
         fixture_id = int(match["fixture"]["id"])
@@ -9987,6 +10005,7 @@ N/A (LIVE odds not used)
             conn.commit()
             if cur.rowcount == 1:
                 sent_today += 1
+                sent_fixtures.add(fixture_id)
                 print(
                     "LIVE SIGNAL SENT:",
                     home, "vs", away, market,
