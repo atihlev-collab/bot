@@ -36,9 +36,9 @@ LIVE_BETS = {}
 TZ = ZoneInfo("Europe/Sofia")
 
 LIVE_SCAN_INTERVAL = 60  # LIVE scan every minute, start-to-start
-LIVE_HEDGE_ENABLED = False
+LIVE_HEDGE_ENABLED = True
 LIVE_HEDGE_MIN_ODD = 2.20
-LIVE_HEDGE_MAX_ODD = 4.00
+LIVE_HEDGE_MAX_ODD = 3.50
 LIVE_HEDGE_STAKE = 10.0  # virtual units per leg during testing
 PREMATCH_SCAN_INTERVAL = 3600  # PREMATCH scan every hour
 
@@ -10184,12 +10184,13 @@ def settle_live_hedge_pairs(live_fixture_ids):
 
 
 def live_hedge_scan(matches):
-    """Send at most two paper signals per exact total-goals line and fixture."""
+    """Low-activity 0-0 UNDER 0.5 experiment; max three Telegram alerts per scan."""
     if not LIVE_HEDGE_ENABLED:
         return
 
     today = datetime.now(TZ).strftime("%Y-%m-%d")
     live_ids = set()
+    candidates = []
 
     try:
         for match in matches or []:
@@ -10206,180 +10207,240 @@ def live_hedge_scan(matches):
             if blocked_league(league) or country in BAD_COUNTRIES:
                 continue
 
-            teams = match.get("teams") or {}
-            home_team = str((teams.get("home") or {}).get("name") or "Home")
-            away_team = str((teams.get("away") or {}).get("name") or "Away")
             minute = int(((fixture.get("status") or {}).get("elapsed")) or 0)
+            if not (25 <= minute <= 65):
+                continue
+
             goals = match.get("goals") or {}
             home_goals = int(goals.get("home") or 0)
             away_goals = int(goals.get("away") or 0)
+            if home_goals != 0 or away_goals != 0:
+                continue
+
+            teams = match.get("teams") or {}
+            home_team = str((teams.get("home") or {}).get("name") or "Home")
+            away_team = str((teams.get("away") or {}).get("name") or "Away")
+
+            stats = get_statistics(fixture_id)
+            if not isinstance(stats, list) or len(stats) < 2:
+                continue
+            home_stats, away_stats = stats[0], stats[1]
+
+            # Do not interpret missing statistics as zero activity.
+            def has_stat(team_stats, wanted):
+                wanted = str(wanted).strip().lower()
+                return any(
+                    str(item.get("type") or "").strip().lower() == wanted
+                    and item.get("value") not in (None, "")
+                    for item in (team_stats or {}).get("statistics", [])
+                    if isinstance(item, dict)
+                )
+
+            required_stats = ("Total Shots", "Shots on Goal", "Expected Goals")
+            if not all(
+                has_stat(team_stats, stat_name)
+                for team_stats in (home_stats, away_stats)
+                for stat_name in required_stats
+            ):
+                print("LIVE HEDGE REJECT: incomplete stats", fixture_id, flush=True)
+                continue
+
+            total_shots = (
+                float(extract(home_stats, "Total Shots") or 0)
+                + float(extract(away_stats, "Total Shots") or 0)
+            )
+            shots_on = (
+                float(extract(home_stats, "Shots on Goal") or 0)
+                + float(extract(away_stats, "Shots on Goal") or 0)
+            )
+            total_xg = (
+                float(extract(home_stats, "Expected Goals") or 0)
+                + float(extract(away_stats, "Expected Goals") or 0)
+            )
+            total_corners = (
+                float(extract(home_stats, "Corner Kicks") or 0)
+                + float(extract(away_stats, "Corner Kicks") or 0)
+            )
+            red_cards = (
+                float(extract(home_stats, "Red Cards") or 0)
+                + float(extract(away_stats, "Red Cards") or 0)
+            )
+
+            # Conservative low-activity filter. Missing red-card fields are
+            # treated as zero, while missing core stats above reject the match.
+            if (
+                total_shots > 8
+                or shots_on > 2
+                or total_xg > 0.60
+                or total_corners > 5
+                or red_cards > 0
+            ):
+                continue
+
+            activity_score = (
+                total_shots * 1.0
+                + shots_on * 3.0
+                + total_xg * 8.0
+                + total_corners * 0.5
+            )
 
             market_data = get_live_hedge_odds(fixture_id)
-            if not market_data:
+            market_key = "FULL_TIME|0.5"
+            market = (market_data or {}).get(market_key)
+            if not market or market.get("period") != "FULL_TIME":
                 continue
-
-            # V1 guardrails: one FULL-TIME total-goals line per fixture,
-            # never track a line already reached by the current score.
-            current_total_goals = home_goals + away_goals
-            eligible_markets = []
-            for candidate_key, candidate in market_data.items():
-                if candidate.get("period") != "FULL_TIME":
-                    continue
-                try:
-                    candidate_line = float(candidate.get("line"))
-                except (TypeError, ValueError):
-                    continue
-                if candidate_line <= current_total_goals:
-                    print(
-                        "LIVE HEDGE REJECT SETTLED LINE:",
-                        fixture_id, candidate_key,
-                        "current_goals=", current_total_goals,
-                        flush=True,
-                    )
-                    continue
-
-                candidate_sides = candidate.get("sides") or {}
-                if "OVER" not in candidate_sides or "UNDER" not in candidate_sides:
-                    continue
-                # Reject extreme longshots and malformed/stale prices.
-                valid_sides = {
-                    side: details for side, details in candidate_sides.items()
-                    if LIVE_HEDGE_MIN_ODD <= float(details.get("odd") or 0)
-                    <= LIVE_HEDGE_MAX_ODD
-                }
-                if not valid_sides:
-                    continue
-                eligible_markets.append((
-                    abs(candidate_line - (current_total_goals + 1.5)),
-                    candidate_line,
-                    candidate_key,
-                    candidate,
-                    valid_sides,
-                ))
-
-            if not eligible_markets:
-                continue
-
-            # Prefer the nearest live line to current goals + 1.5; tie-break
-            # toward the lower line to avoid chasing distant totals.
-            eligible_markets.sort(key=lambda item: (item[0], item[1]))
-            _, _, market_key, market, valid_sides = eligible_markets[0]
             sides = market.get("sides") or {}
 
             conn = sqlite3.connect("v3_ai.db", timeout=10)
             try:
-                    row = conn.execute("""
-                        SELECT id, first_selection, first_odd, second_selection,
-                               second_odd, status
-                        FROM live_hedge_pairs
-                        WHERE fixture_id=? AND signal_date=? AND market_key=?
-                    """, (fixture_id, today, market_key)).fetchone()
+                row = conn.execute("""
+                    SELECT id, first_selection, first_odd, second_selection,
+                           second_odd, status
+                    FROM live_hedge_pairs
+                    WHERE fixture_id=? AND signal_date=? AND market_key=?
+                """, (fixture_id, today, market_key)).fetchone()
 
-                    if row is None:
-                        eligible = [
-                            (selection, details)
-                            for selection, details in valid_sides.items()
-                        ]
-                        if not eligible:
-                            continue
-
-                        # If both sides qualify on the first observation,
-                        # record the better price first; the opposite leg is
-                        # picked up on the next scan and remains independently logged.
-                        selection, details = max(
-                            eligible, key=lambda item: float(item[1]["odd"])
-                        )
-                        odd = float(details["odd"])
-                        provider = str(details.get("provider") or market.get("provider") or "API-Football LIVE odds")
-                        message = (
-                            f"🧪 LIVE HEDGE — ПЪРВИ СИГНАЛ\n\n"
-                            f"🏟 {home_team} vs {away_team}\n"
-                            f"🌍 {country} | {league}\n"
-                            f"⏱ Минута: {minute}\n"
-                            f"📊 {market['market_name']} {float(market['line']):g}\n"
-                            f"🎯 Първи залог: {selection} @ {odd:.2f}\n"
-                            f"💶 Виртуална сума: {LIVE_HEDGE_STAKE:.2f}\n"
-                            f"🔎 Чакаме противоположния пазар при коефициент ≥ {LIVE_HEDGE_MIN_ODD:.2f}\n"
-                            f"📡 Източник: {provider}\n"
-                            f"ℹ️ Експериментален сигнал, не гаранция за печалба."
-                        )
-                        if send_telegram(message):
-                            sent_at = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
-                            conn.execute("""
-                                INSERT OR IGNORE INTO live_hedge_pairs
-                                    (fixture_id, signal_date, market_key, market_name,
-                                     period, line, home_team, away_team, country, league,
-                                     first_selection, first_odd, first_minute,
-                                     first_home_goals, first_away_goals, stake, provider,
-                                     status, created_at)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                                        'WAITING_SECOND', ?)
-                            """, (
-                                fixture_id, today, market_key, market["market_name"],
-                                market["period"], float(market["line"]),
-                                home_team, away_team, country, league,
-                                selection, odd, minute, home_goals, away_goals,
-                                LIVE_HEDGE_STAKE, provider, sent_at,
-                            ))
-                            conn.commit()
-                            print(
-                                "LIVE HEDGE FIRST SENT:",
-                                fixture_id, market_key, selection, odd, flush=True,
-                            )
+                if row is None:
+                    under_details = sides.get("UNDER")
+                    if not under_details:
+                        continue
+                    under_odd = float(under_details.get("odd") or 0)
+                    if not (LIVE_HEDGE_MIN_ODD <= under_odd <= LIVE_HEDGE_MAX_ODD):
                         continue
 
+                    candidates.append({
+                        "kind": "FIRST",
+                        "activity": activity_score,
+                        "fixture_id": fixture_id,
+                        "market_key": market_key,
+                        "market": market,
+                        "under_odd": under_odd,
+                        "provider": str(under_details.get("provider") or market.get("provider") or "API-Football LIVE odds"),
+                        "minute": minute,
+                        "home_goals": home_goals,
+                        "away_goals": away_goals,
+                        "home_team": home_team,
+                        "away_team": away_team,
+                        "country": country,
+                        "league": league,
+                    })
+                else:
                     pair_id, first_selection, first_odd, second_selection, second_odd, status = row
                     if status != "WAITING_SECOND" or second_selection:
                         continue
-
-                    opposite = "UNDER" if first_selection == "OVER" else "OVER"
-                    opposite_details = valid_sides.get(opposite)
-                    if not opposite_details:
+                    over_details = sides.get("OVER")
+                    if not over_details:
                         continue
-                    opposite_odd = float(opposite_details["odd"])
-                    if not (LIVE_HEDGE_MIN_ODD <= opposite_odd <= LIVE_HEDGE_MAX_ODD):
+                    over_odd = float(over_details.get("odd") or 0)
+                    if not (LIVE_HEDGE_MIN_ODD <= over_odd <= LIVE_HEDGE_MAX_ODD):
                         continue
+                    candidates.append({
+                        "kind": "SECOND",
+                        "activity": activity_score,
+                        "fixture_id": fixture_id,
+                        "pair_id": pair_id,
+                        "market": market,
+                        "over_odd": over_odd,
+                        "first_odd": float(first_odd),
+                        "first_selection": first_selection,
+                        "provider": str(over_details.get("provider") or market.get("provider") or "API-Football LIVE odds"),
+                        "minute": minute,
+                        "home_goals": home_goals,
+                        "away_goals": away_goals,
+                        "home_team": home_team,
+                        "away_team": away_team,
+                    })
+            finally:
+                conn.close()
 
-                    first_odd = float(first_odd)
-                    stake = LIVE_HEDGE_STAKE
-                    first_net = round(stake * first_odd - 2 * stake, 2)
-                    second_net = round(stake * opposite_odd - 2 * stake, 2)
-                    provider = str(opposite_details.get("provider") or market.get("provider") or "API-Football LIVE odds")
-                    message = (
-                        f"🧪 LIVE HEDGE — ВТОРИ СИГНАЛ\n\n"
-                        f"🏟 {home_team} vs {away_team}\n"
-                        f"📊 {market['market_name']} {float(market['line']):g}\n"
-                        f"1️⃣ Първи: {first_selection} @ {first_odd:.2f}\n"
-                        f"2️⃣ Втори: {opposite} @ {opposite_odd:.2f}\n"
-                        f"⏱ Минута: {minute}\n"
-                        f"💶 Виртуален залог на всеки: {stake:.2f}\n"
-                        f"📈 Ако спечели първият: {first_net:+.2f}\n"
-                        f"📈 Ако спечели вторият: {second_net:+.2f}\n"
-                        f"📡 Източник: {provider}\n"
-                        f"ℹ️ Теоретична сметка при точни противоположни пазари и еднакви правила; реалният резултат се отчита след уреждането."
-                    )
-                    if send_telegram(message):
-                        paired_at = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
-                        conn.execute("""
-                            UPDATE live_hedge_pairs
-                            SET second_selection=?, second_odd=?, second_minute=?,
-                                second_home_goals=?, second_away_goals=?,
-                                status='PAIRED', paired_at=?
-                            WHERE id=? AND status='WAITING_SECOND'
-                        """, (
-                            opposite, opposite_odd, minute,
-                            home_goals, away_goals, paired_at, pair_id,
-                        ))
-                        conn.commit()
-                        print(
-                            "LIVE HEDGE SECOND SENT:",
-                            fixture_id, market_key, opposite, opposite_odd,
-                            "NET_IF_FIRST_WINS=", first_net,
-                            "NET_IF_SECOND_WINS=", second_net,
-                            flush=True,
-                        )
+        # Quietest fixtures first. Never send more than three hedge alerts
+        # (first or second leg combined) in a single 60-second scan.
+        candidates.sort(key=lambda item: (item["activity"], item["fixture_id"]))
+        sent_this_scan = 0
+        for item in candidates:
+            if sent_this_scan >= 3:
+                break
+
+            fixture_id = item["fixture_id"]
+            market = item["market"]
+            if item["kind"] == "FIRST":
+                selection = "UNDER"
+                odd = item["under_odd"]
+                message = (
+                    f"🧪 LIVE HEDGE — ПЪРВИ СИГНАЛ\\n\\n"
+                    f"🏟 {item['home_team']} vs {item['away_team']}\\n"
+                    f"🌍 {item['country']} | {item['league']}\\n"
+                    f"⏱ Минута: {item['minute']} | Резултат: 0:0\\n"
+                    f"📊 FULL TIME TOTAL GOALS 0.5\\n"
+                    f"🎯 Първи залог: UNDER @ {odd:.2f}\\n"
+                    f"💶 Виртуална сума: {LIVE_HEDGE_STAKE:.2f}\\n"
+                    f"🔎 Чакаме OVER 0.5 при коефициент ≥ {LIVE_HEDGE_MIN_ODD:.2f}\\n"
+                    f"📉 Ниска активност: {item['activity']:.1f} (удари, точни удари, xG, корнери)\\n"
+                    f"📡 Източник: {item['provider']}\\n"
+                    f"ℹ️ Експериментален сигнал, не гаранция за печалба."
+                )
+                if not send_telegram(message):
+                    continue
+                sent_at = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+                conn = sqlite3.connect("v3_ai.db", timeout=10)
+                try:
+                    conn.execute("""
+                        INSERT OR IGNORE INTO live_hedge_pairs
+                            (fixture_id, signal_date, market_key, market_name,
+                             period, line, home_team, away_team, country, league,
+                             first_selection, first_odd, first_minute,
+                             first_home_goals, first_away_goals, stake, provider,
+                             status, created_at)
+                        VALUES (?, ?, ?, ?, 'FULL_TIME', 0.5, ?, ?, ?, ?,
+                                'UNDER', ?, ?, 0, 0, ?, ?, 'WAITING_SECOND', ?)
+                    """, (
+                        fixture_id, today, item["market_key"],
+                        "FULL TIME TOTAL GOALS", item["home_team"], item["away_team"],
+                        item["country"], item["league"], odd, item["minute"],
+                        LIVE_HEDGE_STAKE, item["provider"], sent_at,
+                    ))
+                    conn.commit()
                 finally:
                     conn.close()
+                sent_this_scan += 1
+                print("LIVE HEDGE UNDER 0.5 SENT:", fixture_id, odd, flush=True)
+
+            else:
+                first_odd = item["first_odd"]
+                second_odd = item["over_odd"]
+                stake = LIVE_HEDGE_STAKE
+                first_net = round(stake * first_odd - 2 * stake, 2)
+                second_net = round(stake * second_odd - 2 * stake, 2)
+                message = (
+                    f"🧪 LIVE HEDGE — ВТОРИ СИГНАЛ\\n\\n"
+                    f"🏟 {item['home_team']} vs {item['away_team']}\\n"
+                    f"📊 FULL TIME TOTAL GOALS 0.5\\n"
+                    f"1️⃣ Първи: UNDER @ {first_odd:.2f}\\n"
+                    f"2️⃣ Втори: OVER @ {second_odd:.2f}\\n"
+                    f"⏱ Минута: {item['minute']}\\n"
+                    f"💶 Виртуален залог на всеки: {stake:.2f}\\n"
+                    f"📈 Ако спечели първият: {first_net:+.2f}\\n"
+                    f"📈 Ако спечели вторият: {second_net:+.2f}\\n"
+                    f"📡 Източник: {item['provider']}\\n"
+                    f"ℹ️ Теоретична сметка; резултатът се отчита след официалното уреждане."
+                )
+                if not send_telegram(message):
+                    continue
+                paired_at = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
+                conn = sqlite3.connect("v3_ai.db", timeout=10)
+                try:
+                    conn.execute("""
+                        UPDATE live_hedge_pairs
+                        SET second_selection='OVER', second_odd=?, second_minute=?,
+                            second_home_goals=0, second_away_goals=0,
+                            status='PAIRED', paired_at=?
+                        WHERE id=? AND status='WAITING_SECOND'
+                    """, (second_odd, item["minute"], paired_at, item["pair_id"]))
+                    conn.commit()
+                finally:
+                    conn.close()
+                sent_this_scan += 1
+                print("LIVE HEDGE OVER 0.5 SENT:", fixture_id, second_odd, flush=True)
 
         settle_live_hedge_pairs(live_ids)
     except Exception as e:
