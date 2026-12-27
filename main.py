@@ -10409,7 +10409,7 @@ def live_hedge_scan(matches):
                         over_details = (pending_market.get("sides") or {}).get("OVER")
                         if over_details:
                             over_odd = float(over_details.get("odd") or 0)
-                            if over_odd >= LIVE_HEDGE_MIN_ODD:
+                            if over_odd > LIVE_HEDGE_MIN_ODD:
                                 candidates.append({
                                     "kind": "SECOND",
                                     "activity": activity_score,
