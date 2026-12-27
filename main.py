@@ -10338,17 +10338,17 @@ def live_hedge_scan(matches):
                     if isinstance(item, dict)
                 )
 
-            required_stats = ("Total Shots", "Shots on Goal", "Expected Goals")
+            required_stats = ("Total Shots", "Shots on Goal", "Corner Kicks")
             if not all(
                 has_stat(team_stats, stat_name)
                 for team_stats in (home_stats, away_stats)
                 for stat_name in required_stats
             ):
-                print("LIVE HEDGE REJECT: incomplete stats", fixture_id, flush=True)
+                print("LIVE HEDGE REJECT: incomplete core stats", fixture_id, flush=True)
                 continue
 
             # API-Football fixture statistics are cumulative for the match.
-            # Using them for both halves is intentionally conservative.
+            # xG is supporting evidence when supplied, not a hard data-availability blocker.
             total_shots = (
                 float(extract(home_stats, "Total Shots") or 0)
                 + float(extract(away_stats, "Total Shots") or 0)
@@ -10357,9 +10357,12 @@ def live_hedge_scan(matches):
                 float(extract(home_stats, "Shots on Goal") or 0)
                 + float(extract(away_stats, "Shots on Goal") or 0)
             )
+            home_xg = extract(home_stats, "Expected Goals")
+            away_xg = extract(away_stats, "Expected Goals")
             total_xg = (
-                float(extract(home_stats, "Expected Goals") or 0)
-                + float(extract(away_stats, "Expected Goals") or 0)
+                float(home_xg) + float(away_xg)
+                if home_xg not in (None, "") and away_xg not in (None, "")
+                else None
             )
             total_corners = (
                 float(extract(home_stats, "Corner Kicks") or 0)
@@ -10373,7 +10376,7 @@ def live_hedge_scan(matches):
             if (
                 total_shots > 8
                 or shots_on > 2
-                or total_xg > 0.60
+                or (total_xg is not None and total_xg > 0.60)
                 or total_corners > 5
                 or red_cards > 0
             ):
@@ -10382,7 +10385,7 @@ def live_hedge_scan(matches):
             activity_score = (
                 total_shots * 1.0
                 + shots_on * 3.0
-                + total_xg * 8.0
+                + (total_xg or 0.0) * 8.0
                 + total_corners * 0.5
             )
 
