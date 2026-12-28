@@ -10225,7 +10225,7 @@ def settle_live_hedge_pairs(live_fixture_ids):
 
 
 def live_hedge_scan(matches):
-    """First-half UNDER 0.5 then OVER 0.5, both strictly above 2.20."""
+    """Track independent UNDER 0.5 -> OVER 0.5 pairs in both halves."""
     if not LIVE_HEDGE_ENABLED:
         return
 
@@ -10261,15 +10261,12 @@ def live_hedge_scan(matches):
             # Keep an already-open pair under observation for the entire
             # remaining duration of its exact half. Entry windows below remain
             # narrow; the second leg is not restricted to those entry windows.
-            # This experiment is ONLY first-half UNDER/OVER 0.5.
-            # Do not impose a fixed entry minute: wait for the required price
-            # while the first half is in progress.
+            # Each half is independent; stoppage time remains in its half.
             if match_status == "1H" and 1 <= minute <= 45:
                 period = "FIRST_HALF"
-                period_goals = home_goals + away_goals
-                # Score is NOT an entry condition. The deciding factor is
-                # genuinely low match activity (shots, shots on target, xG,
-                # corners and no red cards), together with the live price.
+                entry_window = True
+            elif match_status == "2H" and minute >= 46:
+                period = "SECOND_HALF"
                 entry_window = True
             else:
                 continue
@@ -10287,9 +10284,9 @@ def live_hedge_scan(matches):
                     SELECT id, market_key, first_odd
                     FROM live_hedge_pairs
                     WHERE fixture_id=? AND signal_date=?
-                      AND status='WAITING_SECOND'
+                      AND period=? AND status='WAITING_SECOND'
                     ORDER BY id LIMIT 1
-                """, (fixture_id, today)).fetchone()
+                """, (fixture_id, today, period)).fetchone()
             finally:
                 pending_conn.close()
 
@@ -10351,24 +10348,25 @@ def live_hedge_scan(matches):
                 print("LIVE HEDGE REJECT: incomplete core stats", fixture_id, flush=True)
                 continue
 
-            # API-Football fixture statistics are cumulative for the match.
-            # xG is supporting evidence when supplied, not a hard data-availability blocker.
-            total_shots = (
+            # API-Football statistics are match-cumulative. For 2H, subtract
+            # the last saved 40'-45' snapshot so only second-half activity is
+            # evaluated. Without a reliable halftime baseline, fail closed.
+            shots_now = (
                 float(extract(home_stats, "Total Shots") or 0)
                 + float(extract(away_stats, "Total Shots") or 0)
             )
-            shots_on = (
+            shots_on_now = (
                 float(extract(home_stats, "Shots on Goal") or 0)
                 + float(extract(away_stats, "Shots on Goal") or 0)
             )
             home_xg = extract(home_stats, "Expected Goals")
             away_xg = extract(away_stats, "Expected Goals")
-            total_xg = (
+            xg_now = (
                 float(home_xg) + float(away_xg)
                 if home_xg not in (None, "") and away_xg not in (None, "")
                 else None
             )
-            total_corners = (
+            corners_now = (
                 float(extract(home_stats, "Corner Kicks") or 0)
                 + float(extract(away_stats, "Corner Kicks") or 0)
             )
@@ -10376,6 +10374,37 @@ def live_hedge_scan(matches):
                 float(extract(home_stats, "Red Cards") or 0)
                 + float(extract(away_stats, "Red Cards") or 0)
             )
+
+            if period == "SECOND_HALF":
+                snapshot_conn = sqlite3.connect("v3_ai.db", timeout=10)
+                try:
+                    halftime_baseline = snapshot_conn.execute("""
+                        SELECT shots, shots_on, xg, corners, minute
+                        FROM live_match_snapshots
+                        WHERE fixture_id=? AND minute BETWEEN 40 AND 45
+                        ORDER BY captured_at DESC LIMIT 1
+                    """, (fixture_id,)).fetchone()
+                except sqlite3.Error as exc:
+                    print("LIVE HEDGE 2H BASELINE ERROR:", fixture_id, repr(exc), flush=True)
+                    halftime_baseline = None
+                finally:
+                    snapshot_conn.close()
+
+                if not halftime_baseline or int(halftime_baseline[4] or 0) < 40:
+                    print("LIVE HEDGE REJECT: missing halftime stats baseline", fixture_id, flush=True)
+                    continue
+                total_shots = max(0.0, shots_now - float(halftime_baseline[0] or 0))
+                shots_on = max(0.0, shots_on_now - float(halftime_baseline[1] or 0))
+                total_corners = max(0.0, corners_now - float(halftime_baseline[3] or 0))
+                total_xg = (
+                    max(0.0, xg_now - float(halftime_baseline[2] or 0))
+                    if xg_now is not None else None
+                )
+            else:
+                total_shots = shots_now
+                shots_on = shots_on_now
+                total_corners = corners_now
+                total_xg = xg_now
 
             if (
                 total_shots > 8
@@ -10402,9 +10431,9 @@ def live_hedge_scan(matches):
                            second_selection, second_odd, status
                     FROM live_hedge_pairs
                     WHERE fixture_id=? AND signal_date=?
-                      AND status='WAITING_SECOND'
+                      AND period=? AND status='WAITING_SECOND'
                     ORDER BY id LIMIT 1
-                """, (fixture_id, today)).fetchone()
+                """, (fixture_id, today, period)).fetchone()
 
                 if pending:
                     pair_id, pending_key, first_selection, first_odd, second_selection, second_odd, status = pending
@@ -10436,8 +10465,8 @@ def live_hedge_scan(matches):
 
                 already_started = conn.execute("""
                     SELECT 1 FROM live_hedge_pairs
-                    WHERE fixture_id=? AND signal_date=? LIMIT 1
-                """, (fixture_id, today)).fetchone()
+                    WHERE fixture_id=? AND signal_date=? AND period=? LIMIT 1
+                """, (fixture_id, today, period)).fetchone()
                 if already_started:
                     continue
 
@@ -10513,7 +10542,7 @@ def live_hedge_scan(matches):
                     f"🎯 Първи залог: UNDER @ {odd:.2f}\\n"
                     f"💶 Виртуална сума: {LIVE_HEDGE_STAKE:.2f}\\n"
                     f"🔎 Чакаме OVER {item['line']:g} за същата линия и полувреме при коефициент > {LIVE_HEDGE_MIN_ODD:.2f}\\n"
-                    f"📉 Ниска активност: {item['activity']:.1f} (статистиката е обща за мача)\\n"
+                    f"📉 Ниска активност за полувремето: {item['activity']:.1f}\\n"
                     f"📡 Източник: {item['provider']}\\n"
                     f"ℹ️ Експериментален сигнал, не гаранция за печалба."
                 )
