@@ -53,40 +53,36 @@ logging.basicConfig(level=logging.WARNING)
 BLOCKED_WORDS = [
 
     "women",
+    "woman",
     "female",
-
-    "youth",
+    "ladies",
+    "femenina",
+    "feminine",
+    "feminin",
+    "femminile",
+    "frauen",
+    "damen",
+    "feminino",
+    "reserve",
+    "reserves",
+    "jong",
+    "academy",
     "u17",
     "u18",
     "u19",
     "u20",
     "u21",
+    "u22",
     "u23",
     "friendly",
     "friendlies",
-    "u22",
-    "u24",
-    "olympic", 
-    "reserve",
-    "reserves",
-    "academy",
-    "amateur"
+    "amateur",
 ]
 
 BAD_COUNTRIES = [
 
-    "Bolivia",
-    "Venezuela",
-    "India",
-    "Indonesia",
-
     "Russia",
-    "Belarus",
-    "Israel",
-    "Nicaragua",
-    "Guatemala",
-    "Honduras",
-    "El Salvador"
+    "Belarus"
 ]
 
 
@@ -1648,11 +1644,7 @@ def analyze_live_match(fixture):
         country = fixture["league"].get("country", "")
         league_name = fixture["league"].get("name", "")
         check_text = f"{country} {league_name} {home_team} {away_team}".lower()
-        blocked_live = [
-            "reserve", "reserves", "u17", "u18", "u19", "u20", "u21",
-            "u22", "u23", "russia", "belarus",
-        ]
-        if country in ("Russia", "Belarus") or any(x in check_text for x in blocked_live):
+        if country in BAD_COUNTRIES or any(x in check_text for x in BLOCKED_WORDS):
             return []
 
         stats = get_statistics(fixture_id)
