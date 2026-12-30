@@ -10363,8 +10363,28 @@ def live_hedge_scan(matches):
                 finally:
                     snapshot_conn.close()
 
+                # Prefer the true halftime baseline. If the bot started late
+                # or missed the HT poll, use the earliest saved second-half
+                # snapshot at least five minutes old. Missing data is never
+                # treated as zero activity.
                 if not halftime_baseline or int(halftime_baseline[4] or 0) < 40:
-                    print("LIVE HEDGE REJECT: missing halftime stats baseline", fixture_id, flush=True)
+                    fallback_conn = sqlite3.connect("v3_ai.db", timeout=10)
+                    try:
+                        halftime_baseline = fallback_conn.execute("""
+                            SELECT shots, shots_on, xg, corners, minute
+                            FROM live_match_snapshots
+                            WHERE fixture_id=? AND minute BETWEEN 46 AND 65
+                              AND captured_at <= ?
+                            ORDER BY captured_at ASC LIMIT 1
+                        """, (fixture_id, time.time() - 300)).fetchone()
+                    except sqlite3.Error as exc:
+                        print("LIVE HEDGE 2H FALLBACK ERROR:", fixture_id, repr(exc), flush=True)
+                        halftime_baseline = None
+                    finally:
+                        fallback_conn.close()
+
+                if not halftime_baseline or int(halftime_baseline[4] or 0) < 46:
+                    print("LIVE HEDGE REJECT: waiting for 5-minute second-half baseline", fixture_id, flush=True)
                     continue
                 total_shots = max(0.0, shots_now - float(halftime_baseline[0] or 0))
                 shots_on = max(0.0, shots_on_now - float(halftime_baseline[1] or 0))
